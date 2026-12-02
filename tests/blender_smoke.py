@@ -2,8 +2,9 @@
 
     blender -b --factory-startup --python tests/blender_smoke.py -- <work dir> <media file or folder>
 
-Builds Media → Frame scores → Pick frames → Write frames → Viewer in a .blend saved in <work dir>, bakes it,
-then checks hashing (stale after a setting change, upstream bake reused), orphan detection, cancel and errors.
+Builds Media → Frame Scores → Pick Frames → Combine Frames (+ the Media's photos) → Viewer in a
+.blend saved in <work dir>, bakes it, then checks hashing (stale after a setting change, upstream bake reused),
+Arrays through the math nodes, orphan detection, cancel and errors.
 """
 
 import shutil
@@ -46,32 +47,40 @@ tree = operators.build_frames_tree("Test", media, folder=Path(media).is_dir())
 r = engine.results(tree)
 print({k: (v.state, v.error) for k, v in r.items()}, flush=True)
 check(r["Media"].state == "ready", "Media evaluates")
-check(r["Frame scores"].state == "missing", "Frame scores starts missing")
-check(r["Pick frames"].state == "waiting", "Pick frames waits for scores")
-check(r["Write frames"].state == "missing", "Write frames starts missing")
+check(r["Frame Scores"].state == "missing", "Frame Scores starts missing")
+check(r["Pick Frames"].state == "missing" and not r["Pick Frames"].info, "Pick Frames starts missing, no count yet")
+check(r["Combine Frames"].state == "waiting", "Combine Frames waits for Pick Frames")
 for k, v in r["Media"].info.items():
     print("   media:", k, v)
 
-# Bake the end of the chain: Frame scores must bake first, then Write frames.
+# Bake the end of the chain: Frame Scores must bake first, then Pick Frames.
 t0 = time.time()
-queued = engine.bake(tree, "Write frames")
-check(queued == ["Frame scores", "Write frames"], f"bake plan {queued}")
+queued = engine.bake(tree, "Pick Frames")
+check(queued == ["Frame Scores", "Pick Frames"], f"bake plan {queued}")
 runtime.run_until_idle(timeout=1800)
 print(f"baked in {time.time() - t0:.0f}s", flush=True)
 for j in engine.JOBS.jobs:
     print("   job", j.label, j.state, j.error, f"{j.finished - j.started:.1f}s")
 s = states(tree)
-check(s["Frame scores"] == "baked" and s["Write frames"] == "baked" and s["Pick frames"] == "ready", f"states after bake {s}")
+check(s["Frame Scores"] == "baked" and s["Pick Frames"] == "baked" and s["Combine Frames"] == "ready",
+      f"states after bake {s}")
 r = engine.results(tree)
-for k, v in r["Pick frames"].info.items():
+for k, v in r["Pick Frames"].info.items():
     print("   picked:", k, v)
-frames = r["Write frames"].outputs["frames"]
+picked_info = dict(r["Pick Frames"].info)
+frames = r["Pick Frames"].outputs["frames"]
 n_frames = sum(len(c["names"]) for c in frames["captures"])
 first = frames["captures"][0]
 check(n_frames > 0 and (Path(frames["bake_dir"]) / first["dir"] / first["names"][0]).is_file(), f"{n_frames} frames on disk")
-picked = sum(len(c["indices"]) for c in r["Pick frames"].outputs["frames"]["captures"])
-check(picked == n_frames, f"written {n_frames} == picked {picked}")
-check(tree.nodes["Write frames"].last_hash == r["Write frames"].hash, "last_hash recorded")
+picked = sum(int(v.split(" of ")[0]) for v in r["Pick Frames"].info.values())
+check(picked == n_frames, f"written {n_frames} == counted {picked}")
+check(tree.nodes["Pick Frames"].last_hash == r["Pick Frames"].hash, "last_hash recorded")
+combined = r["Combine Frames"].outputs["frames"]
+photos = r["Media"].outputs["photos"]["captures"]
+check(len(combined["captures"]) == len(frames["captures"]) + len(photos), f"Combine Frames joins {len(frames['captures'])} video + {len(photos)} photo captures")
+check(all((Path(c["dir"]) / c["names"][0]).is_file() for c in combined["captures"] if c["names"]), "combined frames resolve to files")
+sharp = r["Frame Scores"].outputs["sharpness"]
+check(sharp["type"] == "array" and sharp["domain"] == r["Frame Scores"].outputs["frames"]["hash"], "Sharpness is an Array on Video Frames")
 check((work / "history.jsonl").is_file(), "history.jsonl written")
 
 # Viewer shows a frame in a Blender image.
@@ -79,23 +88,26 @@ from splatting_blender.nodes.viewer import refresh  # noqa: E402
 
 viewer = tree.nodes["Viewer"]
 viewer.index = 3
+viewer.index = 3
 label = refresh(viewer)
 img = bpy.data.images.get("Splatting Viewer")
 check(img is not None and img.size[0] > 0, f"viewer shows {label} ({tuple(img.size) if img else None})")
 
-# Change a Pick frames setting: Write frames becomes stale, Frame scores stays baked (same hash).
-fps_socket = tree.nodes["Pick frames"].inputs["fps"]
-old_scores_hash = r["Frame scores"].hash
-old_write_hash = r["Write frames"].hash
+# Change a Pick Frames setting: Pick Frames becomes stale with a live count, Frame Scores stays baked.
+fps_socket = tree.nodes["Pick Frames"].inputs["fps"]
+old_scores_hash = r["Frame Scores"].hash
+old_write_hash = r["Pick Frames"].hash
 fps_socket.default_value = 2.0
 s = states(tree)
-check(s["Write frames"] == "stale" and s["Frame scores"] == "baked", f"stale after fps change {s}")
-check(engine.results(tree)["Frame scores"].hash == old_scores_hash, "upstream hash unchanged")
-queued = engine.bake(tree, "Write frames")
-check(queued == ["Write frames"], f"only Write frames re-bakes: {queued}")
+check(s["Pick Frames"] == "stale" and s["Frame Scores"] == "baked", f"stale after fps change {s}")
+live = engine.results(tree)["Pick Frames"].info
+check(live and not any(picked_info[k].startswith(v) for k, v in live.items()), f"live count while stale: {live}")
+check(engine.results(tree)["Frame Scores"].hash == old_scores_hash, "upstream hash unchanged")
+queued = engine.bake(tree, "Pick Frames")
+check(queued == ["Pick Frames"], f"only Pick Frames re-bakes: {queued}")
 runtime.run_until_idle(timeout=900)
-check(states(tree)["Write frames"] == "baked", "re-baked")
-n2 = sum(len(c["names"]) for c in engine.results(tree)["Write frames"].outputs["frames"]["captures"])
+check(states(tree)["Pick Frames"] == "baked", "re-baked")
+n2 = sum(len(c["names"]) for c in engine.results(tree)["Pick Frames"].outputs["frames"]["captures"])
 check(0 < n2 < n_frames, f"fewer frames at 2 fps: {n2} < {n_frames}")
 
 # Nothing references the 5 fps bake at 2 fps: it is an orphan.
@@ -104,7 +116,7 @@ check([o["name"] for o in orphans] == [old_write_hash], f"orphans {[o['name'] fo
 
 # Setting 5 fps again finds the 5 fps bake (no re-bake needed).
 fps_socket.default_value = 5.0
-check(states(tree)["Write frames"] == "baked", "5 fps bake reused when settings match it again")
+check(states(tree)["Pick Frames"] == "baked", "5 fps bake reused when settings match it again")
 
 # The same 5 fps from utility nodes (Value 2.5 × 2 via Math) hashes like the typed number: still baked.
 value = tree.nodes.new("SplattingValueNode")
@@ -117,42 +129,75 @@ link = tree.links.new(math_node.outputs["value"], fps_socket)
 tree.update()
 r = engine.results(tree)
 check(r["Math"].outputs["value"]["value"] == 5.0, f"math 2.5 × 2 = {r['Math'].outputs['value'].get('value')}")
-check(r["Pick frames"].values["fps"] == 5.0 and r["Write frames"].state == "baked", "linked fps 5 reuses the bake")
+check(r["Pick Frames"].values["fps"] == 5.0 and r["Pick Frames"].state == "baked", "linked fps 5 reuses the bake")
 value.value = 1.5
-check(engine.results(tree)["Write frames"].state == "stale", "changing the driving Value makes the bake stale")
+check(engine.results(tree)["Pick Frames"].state == "stale", "changing the driving Value makes the bake stale")
 check(not next(s for s in math_node.inputs if s.identifier == "c").enabled, "Math hides its unused third input")
 tree.links.remove(link)
 math_node.inputs["a"].default_value = 1.0
-check(engine.results(tree)["Pick frames"].values["fps"] == 5.0, "unlinked socket uses its typed value again")
+check(engine.results(tree)["Pick Frames"].values["fps"] == 5.0, "unlinked socket uses its typed value again")
+
+# Arrays: the blur test built from nodes (Rolling Median → × blur ratio → Compare) gives exactly the
+# notebooks' picks; math on an Array is an Array on the same frames; an Array can't drive a single number.
+from splatting_blender.core import arrays as A  # noqa: E402
+from splatting_blender.core.frames import sample_sharpest  # noqa: E402
+from splatting_blender.nodes.frames import load_times  # noqa: E402
+
+pick = tree.nodes["Pick Frames"]
+r = engine.results(tree)
+vf = r["Frame Scores"].outputs["frames"]
+c0 = vf["captures"][0]
+_, want = sample_sharpest(load_times(vf, c0), A.by_id(sharp)[c0["id"]], 5.0, 0.6, 31)
+check(picked_info[c0["id"]].startswith(f"{len(want)} of "), f"node-built blur test = sample_sharpest ({len(want)} frames)")
+sel = r["Sharp Enough"].outputs["value"]
+check(sel.get("dtype") == "bool" and sel["domain"] == sharp["domain"], "Compare on Arrays gives a boolean Array on Video Frames")
+check(r["Rolling Median"].outputs["value"]["domain"] == sharp["domain"], "Rolling Median keeps the domain")
+ratio = tree.nodes["Blur Ratio"]
+ratio.inputs["b"].default_value = 1.0
+r = engine.results(tree)
+check(r["Pick Frames"].state == "stale" and not r["Pick Frames"].info[c0["id"]].startswith(f"{len(want)} of "),
+      f"blur ratio 1.0 changes the live count: {r['Pick Frames'].info[c0['id']]}")
+ratio.inputs["b"].default_value = 0.6
+red = tree.links.new(tree.nodes["Rolling Median"].outputs["value"], pick.inputs["fps"])
+tree.update()
+check(not red.is_valid, "an Array socket into a number setting is a red link")
+tree.links.remove(red)
+bad_link = tree.links.new(tree.nodes["Blur Ratio"].outputs["value"], pick.inputs["fps"])
+tree.update()
+r = engine.results(tree)
+check(r["Pick Frames"].state == "error" and "single number" in r["Pick Frames"].error, f"math carrying an Array into a number setting: {r['Pick Frames'].error}")
+tree.links.remove(bad_link)
+tree.update()
+check(states(tree)["Pick Frames"] == "baked", "back to 5 fps / 0.6: bake reused")
 
 # Cancel a running bake: partial folder stays, state is not baked.
 fps_socket.default_value = 3.0
-engine.bake(tree, "Write frames")
+engine.bake(tree, "Pick Frames")
 runtime.step()
 t0 = time.time()
-while states(tree)["Write frames"] != "running" and time.time() - t0 < 30:
+while states(tree)["Pick Frames"] != "running" and time.time() - t0 < 30:
     time.sleep(0.2)
     runtime.step()
 time.sleep(2)
 runtime.step()
-engine.JOBS.cancel((tree.name, "Write frames"))
+engine.JOBS.cancel((tree.name, "Pick Frames"))
 runtime.step()
 r = engine.results(tree)
-check(r["Write frames"].state in ("stale", "missing") and r["Write frames"].resumable, f"cancelled: {r['Write frames'].state}")
-engine.free(tree, "Write frames")
-check(not engine.results(tree)["Write frames"].resumable, "free removes the partial folder")
+check(r["Pick Frames"].state in ("stale", "missing") and r["Pick Frames"].resumable, f"cancelled: {r['Pick Frames'].state}")
+engine.free(tree, "Pick Frames")
+check(not engine.results(tree)["Pick Frames"].resumable, "free removes the partial folder")
 
 # Errors: a missing file is reported on the node, downstream waits.
 tree.nodes["Media"].source = "FILE"
 tree.nodes["Media"].filepath = str(work / "nope.mp4")
 r = engine.results(tree)
 check(r["Media"].state == "error" and "not found" in r["Media"].error, f"missing file error: {r['Media'].error}")
-check(r["Frame scores"].state == "error", f"downstream of an error: {r['Frame scores'].state} {r['Frame scores'].error}")
+check(r["Frame Scores"].state == "error", f"downstream of an error: {r['Frame Scores'].state} {r['Frame Scores'].error}")
 
 # Incompatible link is flagged invalid.
-bad = tree.links.new(tree.nodes["Media"].outputs["media"], tree.nodes["Pick frames"].inputs["scores"])
+bad = tree.links.new(tree.nodes["Media"].outputs["videos"], tree.nodes["Pick Frames"].inputs["frames"])
 tree.update()
-check(not bad.is_valid, "Media → Frame scores socket link is invalid")
+check(not bad.is_valid, "Media Videos → Pick Frames' Video Frames link is invalid")
 
 addon.unregister()
 print("RESULT:", "OK" if not FAILED else f"{len(FAILED)} FAILED: {FAILED}", flush=True)

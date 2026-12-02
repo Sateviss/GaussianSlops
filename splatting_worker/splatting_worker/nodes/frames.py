@@ -1,6 +1,6 @@
-"""Frame scores and Write frames (BLENDER_PLAN.md §7, Input & frames).
+"""Frame Scores and Pick Frames (BLENDER_PLAN.md §7, Input & frames).
 
-Ported from notebooks/01_video_to_sparse.py: `score_frames`, `write_frames`.
+Ported from notebooks/01_video_to_sparse.py: `score_frames`, `write_frames` (Pick Frames' bake).
 """
 
 from __future__ import annotations
@@ -68,14 +68,15 @@ def plot_scores(times, scores, title: str, out_png: Path) -> None:
 
 @node("frame_scores")
 def frame_scores(job: Job) -> dict:
+    """Outputs Video Frames (every decoded frame's time, per capture) and Sharpness, an Array on them."""
     _decoder_threads(job)
-    media = job.input("media")
+    media = job.input("videos")
     videos = [c for m in media for c in m.get("captures", []) if c.get("kind") == "video"]
     if not videos:
         raise JobError("no videos in the connected Media")
     total = sum(int(c.get("probe", {}).get("frame_count") or 0) for c in videos)
     job.progress.set(total=total or 1, message="scoring frames")
-    out, info, images = [], {}, []
+    frames, groups, info, images = [], [], {}, []
     for c in videos:
         job.progress.set(message=f"scoring {c['id']}")
         t, s = score_video(c["path"], on_frames=job.progress.advance)
@@ -87,21 +88,26 @@ def frame_scores(job: Job) -> dict:
         png = f"plots/{c['id']}.png"
         plot_scores(t, s, f"{c['id']}: sharpness per frame", job.out_dir / png)
         images.append(png)
-        out.append({**c, "scores": rel, "plot": png, "decoded_frames": int(len(t))})
+        frames.append({**c, "times_file": rel, "n": int(len(t))})
+        groups.append({"id": c["id"], "n": int(len(t)), "file": rel, "key": "scores", "plot": png})
         info[c["id"]] = f"{len(t)} frames, median sharpness {np.median(s):.0f}"
         print(f"{c['id']}: {len(t)} frames scored", flush=True)
-    return dict(outputs={"scores": {"type": "frame_scores", "captures": out}}, info=info, images=images)
+    outputs = {
+        "frames": {"type": "video_frames", "captures": frames},
+        "sharpness": {"type": "array", "domain_of": "frames", "dtype": "float", "groups": groups},
+    }
+    return dict(outputs=outputs, info=info, images=images)
 
 
-@node("write_frames")
-def write_frames(job: Job) -> dict:
-    """Decode again and write only the chosen frames as JPEGs (grab() skips without converting)."""
+@node("pick_frames")
+def pick_frames(job: Job) -> dict:
+    """Decode again and write only the picked frames as JPEGs (grab() skips without converting). Which frames
+    is decided by the add-on (its `sample_sharpest` / `sample_uniform`) and arrives as the job's plan."""
     _decoder_threads(job)
-    flist = job.input("frames")
     quality = int(job.settings.get("jpeg_quality", 95))
-    caps = [c for c in flist.get("captures", []) if c.get("kind") == "video"]
+    caps = [c for c in job.plan.get("captures", []) if c.get("kind") == "video"]
     if not caps:
-        raise JobError("the frame list is empty")
+        raise JobError("no frames picked")
     total = sum(max(c["indices"]) + 1 for c in caps if c.get("indices"))
     job.progress.set(total=total or 1, message="writing frames")
     out, info = [], {}
@@ -137,5 +143,6 @@ def write_frames(job: Job) -> dict:
         keep = {k: v for k, v in c.items() if k not in ("indices", "times", "scores", "plot")}
         out.append({**keep, "dir": rel_dir, "names": names, "indices": kept_idx, "times": kept_t,
                     "width": size[0], "height": size[1]})
-        info[c["id"]] = f"{len(names)} frames, {size[0]}×{size[1]}"
+        picked = job.plan.get("info", {}).get(c["id"]) or f"{len(names)} frames"
+        info[c["id"]] = f"{picked} · {size[0]}×{size[1]}"
     return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)

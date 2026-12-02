@@ -2,11 +2,11 @@
 
     blender <scene>.blend --python tools/demo.py -- <media file or folder> [--no-bake] [--math]
 
---math drives Pick frames' fps from utility nodes (Value 2.5 × Math Multiply 2 = 5).
+--math drives Pick Frames' fps from utility nodes (Value 2.5 × Math Multiply 2 = 5).
 
 Uses the installed add-on (tools/dev_install.py). Lays out a Splatting node editor with the sidebar's
 Splatting tab and an Image Editor for the Viewer, creates the tree "Frames" if the file has none, then
-bakes Write frames. The window stays open; nothing is saved.
+bakes Pick Frames. The window stays open; nothing is saved.
 """
 
 import sys
@@ -32,7 +32,7 @@ def setup():
         if tree is None:
             tree = operators.build_frames_tree("Frames", media, folder=Path(media).is_dir())
             if "--math" in args:
-                pick = tree.nodes["Pick frames"]
+                pick = tree.nodes["Pick Frames"]
                 value = tree.nodes.new("SplattingValueNode")
                 value.value, value.location = 2.5, (pick.location.x - 520, pick.location.y - 330)
                 mul = tree.nodes.new("SplattingMathNode")
@@ -59,11 +59,11 @@ def setup():
                     pass
         for n in tree.nodes:
             n.select = False
-        if "Write frames" in tree.nodes:
-            tree.nodes.active = tree.nodes["Write frames"]
+        if "Pick Frames" in tree.nodes:
+            tree.nodes.active = tree.nodes["Pick Frames"]
         bpy.app.timers.register(lambda: _frame(win, right), first_interval=0.5)
-        if bake and "Write frames" in tree.nodes:
-            engine.bake(tree, "Write frames")
+        if bake and "Pick Frames" in tree.nodes:
+            engine.bake(tree, "Pick Frames")
             operators.ensure_timer()
     except Exception:  # noqa: BLE001
         traceback.print_exc()

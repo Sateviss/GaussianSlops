@@ -1,9 +1,9 @@
-# GaussianSlops: S25 video → COLMAP → Gaussian splats, as a Blender add-on
+# GaussianSlops: video and photos → COLMAP → Gaussian splats, as a Blender add-on
 
 **Current work: the Blender 5.3 add-on.** Read `BLENDER_PLAN.md` (the design, milestones in §10) and
 `README.md` (layout, setup, status). The marimo notebooks (`notebooks/`, described below) are the
 **reference implementation**: port from them, don't maintain them (their env: `notebooks/requirements.txt`,
-WSL). `docs/colmap_s25_splat_conversation.md` is the COLMAP settings history ("chat §N");
+WSL). `docs/colmap_settings_conversation.md` is the COLMAP settings history ("chat §N");
 `docs/BLENDER_NODES.html` draws the planned node tree.
 
 ## Ground rules from the user
@@ -40,9 +40,9 @@ Windows 11, RTX 4070 SUPER 12 GB (driver CUDA 13.5), 31 GB RAM (WSL gets 19 GB).
 - `data/<scene>/colmap/<workspace>/sparse/<mapper>_<hash>/<n>/`: models (open with `pycolmap.Reconstruction`).
 - Workspace and sparse folder names contain a hash of their parameters. A new setting means a new folder, never a reused database.
 
-## S25 lessons (don't regress)
+## Lessons from real captures (don't regress)
 - Extract ~5 fps from 60 fps video, never every frame (§8). Sequential overlap should span ≥ 3 s.
-- Intrinsics prior: f ≈ 1290 px per 1920 px long side (≈ 1400 with stabilisation); principal point = centre of the *actual* frame (portrait 1080×1920 → 540, 960) (§5–6).
+- Intrinsics prior (phone main camera): f ≈ 1290 px per 1920 px long side (≈ 1400 with stabilisation); principal point = centre of the *actual* frame (portrait 1080×1920 → 540, 960) (§5–6).
 - Step 3 sets the start focal **per capture folder** (factor × long side, 0 = auto: COLMAP's 1.2 for video, EXIF for photos; shown with its 35 mm equivalent = diagonal convention). COLMAP's reader options are per extraction call, so differing values → one `extract_features` call per folder (photo overrides via `camera_params`). Uniform values use a single call and the plain `feature_cfg` hash.
 - Fresh database whenever extraction parameters change (§4).
 - The global mapper places frames with 0–2 3D points anyway; some land thousands of units away (Home: 8 of 7088). Anything sized from the camera spread (viewer point size, frustums, grid) must use the 1st–99th percentile, not `ptp`. Step 6c removes them.

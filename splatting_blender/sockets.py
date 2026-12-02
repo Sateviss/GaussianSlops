@@ -5,8 +5,7 @@ import bpy
 # handle "type" → (socket idname suffix, label, colour)
 LINK_TYPES = {
     "media": ("Media", "Media", (0.85, 0.55, 0.20, 1.0)),
-    "frame_scores": ("FrameScores", "Frame scores", (0.75, 0.75, 0.30, 1.0)),
-    "frame_list": ("FrameList", "Frame list", (0.60, 0.80, 0.35, 1.0)),
+    "video_frames": ("VideoFrames", "Video Frames", (0.75, 0.75, 0.30, 1.0)),
     "frames": ("Frames", "Frames", (0.30, 0.75, 0.45, 1.0)),
     "database": ("Database", "Database", (0.55, 0.40, 0.75, 1.0)),
     "pairs": ("Pairs", "Pairs", (0.70, 0.45, 0.80, 1.0)),
@@ -15,19 +14,21 @@ LINK_TYPES = {
     "markers": ("Markers", "Markers", (0.95, 0.80, 0.20, 1.0)),
     "planes": ("Planes", "Planes", (0.55, 0.85, 0.90, 1.0)),
     "shapes": ("Shapes", "Shapes", (0.45, 0.65, 0.65, 1.0)),
-    "depth_maps": ("DepthMaps", "Depth maps", (0.50, 0.50, 0.55, 1.0)),
+    "depth_maps": ("DepthMaps", "Depth Maps", (0.50, 0.50, 0.55, 1.0)),
     "masks": ("Masks", "Masks", (0.85, 0.85, 0.85, 1.0)),
     "neighbours": ("Neighbours", "Neighbours", (0.65, 0.55, 0.45, 1.0)),
-    "votes": ("Votes", "Votes", (0.80, 0.50, 0.60, 1.0)),
-    "training_set": ("TrainingSet", "Training set", (0.35, 0.80, 0.80, 1.0)),
+    "training_set": ("TrainingSet", "Training Set", (0.35, 0.80, 0.80, 1.0)),
     "splats": ("Splats", "Splats", (0.95, 0.45, 0.75, 1.0)),
     "scene": ("Scene", "Scene", (1.00, 1.00, 1.00, 1.0)),
+    # One number per element of a domain (every decoded video frame, every point, …), see core/arrays.py.
+    "array": ("Array", "Array", (0.63, 0.63, 0.63, 1.0)),
     "any": ("Any", "Any", (0.60, 0.60, 0.60, 1.0)),
 }
 
 
 # Value links (shader-editor style): a handle {"type": "float", "value": 5.0}. Unlinked value sockets show
-# their own default_value on the node; float/int/bool convert into each other implicitly.
+# their own default_value on the node; float/int/bool convert into each other implicitly. A value socket made
+# with `array=True` (diamond, like a Geometry Nodes field) also takes an Array and then works per element.
 VALUE_TYPES = {
     "float": ("Float", "Value", (0.63, 0.63, 0.63, 1.0)),
     "int": ("Int", "Integer", (0.35, 0.55, 0.36, 1.0)),
@@ -42,8 +43,8 @@ def idname(link_type: str) -> str:
 
 IDNAME_TO_TYPE = {idname(t): t for t in LINK_TYPES}
 
-# Extra links allowed besides same-type ones: (from type, to type). A photo Media plugs into Frames (§5).
-CONVERSIONS = {("media", "frames")} | {(a, b) for a in VALUE_TYPES for b in VALUE_TYPES}
+# Extra links allowed besides same-type ones: (from type, to type).
+CONVERSIONS = {(a, b) for a in VALUE_TYPES for b in VALUE_TYPES}
 
 
 def link_type_of(socket_idname: str) -> str | None:
@@ -53,11 +54,22 @@ def link_type_of(socket_idname: str) -> str | None:
     return t
 
 
+def accepts_array(socket_idname: str) -> bool:
+    cls = VALUE_CLASSES.get(socket_idname)
+    return bool(cls and cls.accepts_array)
+
+
 def compatible(from_idname: str, to_idname: str) -> bool:
+    """Static check (drawn red when False). A per-element value output may carry a single number or an Array,
+    so it is allowed into Array inputs too; the evaluation reports a mismatch on the node."""
     a, b = link_type_of(from_idname), link_type_of(to_idname)
     if a is None or b is None:
         return False
-    return a == b or b == "any" or (a, b) in CONVERSIONS
+    if a == b or b == "any" or (a, b) in CONVERSIONS:
+        return True
+    if a == "array" and b in VALUE_TYPES:
+        return accepts_array(to_idname)
+    return b == "array" and a in VALUE_TYPES and accepts_array(from_idname)
 
 
 def convert_value(v, kind: str):
@@ -66,6 +78,13 @@ def convert_value(v, kind: str):
     if kind == "int":
         return int(round(float(v)))
     return float(v)
+
+
+def shape_for(socket_idname: str) -> str:
+    """Diamond = an Array, diamond with a dot = a number or an Array (as Geometry Nodes draws fields)."""
+    if link_type_of(socket_idname) == "array":
+        return "DIAMOND"
+    return "DIAMOND_DOT" if accepts_array(socket_idname) else "CIRCLE"
 
 
 def _touch(self, context):
@@ -85,7 +104,7 @@ def _value_prop(kind: str, opts: dict):
     return bpy.props.BoolProperty(**o)
 
 
-def _make_value_socket(kind: str, name: str, opts: dict):
+def _make_value_socket(kind: str, name: str, opts: dict, array: bool = False):
     suffix, label, colour = VALUE_TYPES[kind]
 
     def draw(self, context, layout, node, text):
@@ -99,33 +118,29 @@ def _make_value_socket(kind: str, name: str, opts: dict):
         return colour
 
     return type(name, (bpy.types.NodeSocket,), {
-        "bl_idname": name, "bl_label": label, "link_type": kind, "draw": draw,
-        "draw_color_simple": draw_color_simple, "__annotations__": {"default_value": _value_prop(kind, opts)},
+        "bl_idname": name, "bl_label": label, "link_type": kind, "accepts_array": array, "draw": draw,
+        "draw_color_simple": draw_color_simple,
+        "__annotations__": {"default_value": _value_prop(kind, opts)},
     })
 
 
 VALUE_CLASSES: dict[str, type] = {}
 
 
-def value_socket(kind: str, **opts) -> str:
+def value_socket(kind: str, array: bool = False, owner: str = "", **opts) -> str:
     """idname of a value socket with these property options (default, min, max, soft_min/max, subtype, unit,
-    precision, step, description). Each distinct option set is its own registered class, so every parameter
-    gets its own slider range, as shader nodes do."""
-    if not opts:
-        base = idname(kind)
-        VALUE_CLASSES.setdefault(base, _make_value_socket(kind, base, {}))
-        return base
-    import hashlib
-
-    key = hashlib.sha1(repr(sorted(opts.items())).encode()).hexdigest()[:10]
-    name = f"{idname(kind)}_{key}"
+    precision, step, description). Each parameter (`owner` = "<node type>_<parameter>") is its own registered
+    class, so it gets its own slider range, as shader nodes do. The name depends only on the owner, so changing
+    a range or tooltip keeps the sockets of saved trees. `array=True`: the socket also takes Arrays."""
+    name = idname(kind) + (f"_{owner}" if owner else "_array" if array else "")
     if name not in VALUE_CLASSES:
-        VALUE_CLASSES[name] = _make_value_socket(kind, name, opts)
+        VALUE_CLASSES[name] = _make_value_socket(kind, name, opts, array)
     return name
 
 
 for _k in VALUE_TYPES:
     value_socket(_k)
+    value_socket(_k, array=True)
 
 
 def _make_socket(link_type: str):

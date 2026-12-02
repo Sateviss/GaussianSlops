@@ -51,7 +51,7 @@ class SPLATTING_OT_free(_NodeOp, bpy.types.Operator):
     """Delete this node's bake folder (its current settings' result)"""
 
     bl_idname = "splatting.free"
-    bl_label = "Free bake"
+    bl_label = "Free Bake"
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event, title="Delete this bake from disk?",
@@ -69,7 +69,7 @@ class SPLATTING_OT_cancel(_NodeOp, bpy.types.Operator):
     """Stop this node's bake (kills the worker; resumable steps keep their partial results)"""
 
     bl_idname = "splatting.cancel"
-    bl_label = "Cancel bake"
+    bl_label = "Cancel Bake"
 
     def execute(self, context):
         tree, node = self.get(context)
@@ -83,7 +83,7 @@ class SPLATTING_OT_cancel_all(bpy.types.Operator):
     """Stop every queued and running bake"""
 
     bl_idname = "splatting.cancel_all"
-    bl_label = "Cancel all bakes"
+    bl_label = "Cancel All Bakes"
 
     def execute(self, context):
         engine.JOBS.cancel_all()
@@ -95,7 +95,7 @@ class SPLATTING_OT_clear_finished(bpy.types.Operator):
     """Remove finished jobs from the list"""
 
     bl_idname = "splatting.clear_finished"
-    bl_label = "Clear finished"
+    bl_label = "Clear Finished"
 
     def execute(self, context):
         engine.JOBS.forget_finished()
@@ -106,7 +106,7 @@ class SPLATTING_OT_open_folder(bpy.types.Operator):
     """Open the folder in the file browser"""
 
     bl_idname = "splatting.open_folder"
-    bl_label = "Open folder"
+    bl_label = "Open Folder"
 
     path: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
 
@@ -128,7 +128,7 @@ class SPLATTING_OT_scan_orphans(bpy.types.Operator):
     """Find bake folders that no node in this file references"""
 
     bl_idname = "splatting.scan_orphans"
-    bl_label = "Find orphaned bakes"
+    bl_label = "Find Orphaned Bakes"
 
     def execute(self, context):
         ORPHANS["items"] = BakeStore(P.scene_dir()).orphans(engine.referenced_bakes())
@@ -142,7 +142,7 @@ class SPLATTING_OT_delete_orphans(bpy.types.Operator):
     """Delete orphaned bake folders from disk"""
 
     bl_idname = "splatting.delete_orphans"
-    bl_label = "Delete orphaned bakes"
+    bl_label = "Delete Orphaned Bakes"
 
     path: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"}, description="One folder; empty = all listed")
 
@@ -197,10 +197,10 @@ class SPLATTING_OT_viewer_show(_NodeOp, bpy.types.Operator):
 
 
 class SPLATTING_OT_new_tree(bpy.types.Operator):
-    """New Splatting tree with Media → Frame scores → Pick frames → Write frames → Viewer"""
+    """New Splatting tree: Media → Frame Scores → Pick Frames → Combine Frames (+ the Media's photos) → Viewer"""
 
     bl_idname = "splatting.new_tree"
-    bl_label = "New frames tree"
+    bl_label = "New Frames Tree"
 
     def execute(self, context):
         tree = build_frames_tree("Splatting")
@@ -211,25 +211,41 @@ class SPLATTING_OT_new_tree(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def build_frames_tree(name: str, media_path: str = "", folder: bool = False):
+def build_frames_tree(name: str, media_path: str = "", folder: bool = False, blur_ratio: float = 0.6,
+                      window: int = 31):
+    """Videos: Frame Scores → Pick Frames, whose Selection is the blur test built from nodes (Sharpness ≥
+    blur ratio × Rolling Median of Sharpness); Pick Frames' bake writes the frames. Photos skip the picking;
+    both meet in Combine Frames."""
     tree = bpy.data.node_groups.new(name, engine.TREE_IDNAME)
-    spec = [("SplattingMediaNode", "Media"), ("SplattingFrameScoresNode", "Frame scores"),
-            ("SplattingPickFramesNode", "Pick frames"), ("SplattingWriteFramesNode", "Write frames"),
-            ("SplattingViewerNode", "Viewer")]
-    nodes = []
-    for i, (idn, label) in enumerate(spec):
+    spec = {"Media": ("SplattingMediaNode", (0, 0)), "Frame Scores": ("SplattingFrameScoresNode", (300, 0)),
+            "Rolling Median": ("SplattingRollingNode", (600, -260)), "Blur Ratio": ("SplattingMathNode", (800, -260)),
+            "Sharp Enough": ("SplattingCompareNode", (1000, -200)),
+            "Pick Frames": ("SplattingPickFramesNode", (1250, 0)),
+            "Combine Frames": ("SplattingCombineFramesNode", (1560, -60)), "Viewer": ("SplattingViewerNode", (1840, 0))}
+    nodes = {}
+    for label, (idn, loc) in spec.items():
         n = tree.nodes.new(idn)
         n.name = n.label = label
-        n.location = (i * 300, 0)
-        nodes.append(n)
-    media = nodes[0]
+        n.location = loc
+        nodes[label] = n
+    media = nodes["Media"]
     if media_path:
         media.source = "FOLDER" if folder else "FILE"
         if folder:
             media.dirpath = media_path
         else:
             media.filepath = media_path
-    links = [(0, "media", 1, "media"), (1, "scores", 2, "scores"), (2, "frames", 3, "frames"), (3, "frames", 4, "data")]
+    nodes["Rolling Median"].inputs["window"].default_value = window
+    ratio = nodes["Blur Ratio"]
+    ratio.operation = "MULTIPLY"
+    ratio.inputs["b"].default_value = blur_ratio
+    nodes["Sharp Enough"].operation = "GREATER_EQUAL"
+    links = [("Media", "videos", "Frame Scores", "videos"), ("Frame Scores", "frames", "Pick Frames", "frames"),
+             ("Frame Scores", "sharpness", "Rolling Median", "array"), ("Rolling Median", "value", "Blur Ratio", "a"),
+             ("Frame Scores", "sharpness", "Sharp Enough", "a"), ("Blur Ratio", "value", "Sharp Enough", "b"),
+             ("Sharp Enough", "value", "Pick Frames", "selection"),
+             ("Pick Frames", "frames", "Combine Frames", "frames"), ("Media", "photos", "Combine Frames", "frames"),
+             ("Combine Frames", "frames", "Viewer", "data")]
     for a, out_id, b, in_id in links:
         tree.links.new(nodes[a].outputs[out_id], nodes[b].inputs[in_id])
     return tree

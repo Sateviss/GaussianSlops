@@ -142,6 +142,7 @@ class Job:
         self.settings: dict = self.spec.get("settings", {})
         self.perf: dict = self.spec.get("perf", {})
         self.inputs: dict = self.spec.get("inputs", {})
+        self.plan: dict = self.spec.get("plan", {})  # work decided by the add-on (BLENDER_PLAN.md §3)
         self.tools: dict = self.spec.get("tools", {})
         self.out_dir = Path(self.spec["out_dir"])
         self.out_dir.mkdir(parents=True, exist_ok=True)

@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 # The add-on package imports bpy at the top; its `core` sub-package doesn't, so import it directly.
 sys.path.insert(0, str(REPO / "splatting_blender"))
 
+from core import arrays  # noqa: E402
 from core.bakes import BakeStore  # noqa: E402
 from core.frames import sample_sharpest, sample_uniform  # noqa: E402
 from core.hashing import node_hash, stable_hash  # noqa: E402
@@ -64,6 +65,23 @@ def test_sample_time_range_and_uniform():
     assert len(u) == 200 and np.allclose(np.diff(t[u]), 0.1, atol=1e-6)
 
 
+def test_arrays_elementwise_and_domains(tmp_path):
+    np.savez(tmp_path / "s.npz", scores=np.array([1.0, 2.0, 3.0]), other=np.array([4.0, 5.0]))
+    baked = dict(type="array", domain="d1", hash="h1", bake_dir=str(tmp_path),
+                 groups=[dict(id="a", n=3, file="s.npz", key="scores"), dict(id="b", n=2, file="s.npz", key="other")])
+    res, tpl = arrays.elementwise(lambda x, y: x * y, [baked, 2.0])
+    assert tpl is baked and [r.tolist() for r in res] == [[2, 4, 6], [8, 10]]
+    made = arrays.make("d1", tpl["groups"], res)
+    total, _ = arrays.elementwise(lambda x, y: x + y, [made, baked])
+    assert [r.tolist() for r in total] == [[3, 6, 9], [12, 15]]
+    assert arrays.elementwise(lambda x, y: x + y, [1.0, 2.0]) == (3.0, None)
+    with pytest.raises(arrays.ArrayError):
+        arrays.elementwise(lambda x, y: x + y, [made, dict(made, domain="d2")])
+    written = arrays.to_files(dict(made, hash="m1"), tmp_path / "inputs")
+    assert "values" not in written and [a.tolist() for a in arrays.load(dict(written, hash="m1x"))] == [[2, 4, 6], [8, 10]]
+    assert arrays.summary(arrays.make("d", [{"id": "a"}], [np.array([True, False, True])])) == ["a: 2 of 3 true"]
+
+
 def test_scan_folder(tmp_path):
     (tmp_path / "cam").mkdir()
     (tmp_path / "cam" / "a.mp4").write_bytes(b"x")
@@ -85,13 +103,13 @@ def _wait(jm, timeout=60):
         jm.tick()
 
 
-def _prep(tmp_path, node_type, h, python, inputs=None, settings=None):
+def _prep(tmp_path, node_type, h, python, inputs=None, settings=None, plan=None):
     store = BakeStore(tmp_path)
     out = store.partial_dir(node_type, h)
     return lambda: dict(
         node_type=node_type, hash=h, python=python, out_dir=out, final_dir=store.final_dir(node_type, h),
         spec=dict(protocol=1, node_type=node_type, hash=h, settings=settings or {}, inputs=inputs or {},
-                  out_dir=str(out), tools={}))
+                  plan=plan or {}, out_dir=str(out), tools={}))
 
 
 def test_job_manager_runs_worker_and_finalises(tmp_path):
@@ -109,8 +127,8 @@ def test_job_manager_runs_worker_and_finalises(tmp_path):
     assert [j.key for j in finished] == [("t", "a"), ("t", "b")]
 
 
-def test_worker_frame_list_roundtrip(tmp_path):
-    """write_frames on a tiny synthetic clip made with OpenCV (format test only, not a capture)."""
+def test_worker_pick_frames_writes_planned_frames(tmp_path):
+    """pick_frames on a tiny synthetic clip made with OpenCV (format test only, not a capture)."""
     import cv2
 
     video = tmp_path / "clip.avi"
@@ -120,15 +138,14 @@ def test_worker_frame_list_roundtrip(tmp_path):
     vw.release()
     jm = JobManager()
     cap = dict(id="dir/clip", kind="video", path=str(video), probe=dict(frame_count=30))
-    flist = dict(type="frame_list", hash="x", ready=True,
-                 captures=[dict(cap, indices=[0, 10, 20], times=[0.0, 0.333, 0.667])])
+    plan = dict(captures=[dict(cap, indices=[0, 10, 20], times=[0.0, 0.333, 0.667])])
     jm.enqueue(("t", "w"), "w", False, set(),
-               _prep(tmp_path, "write_frames", "hw", sys.executable, {"frames": flist}, {"jpeg_quality": 90}))
+               _prep(tmp_path, "pick_frames", "hw", sys.executable, {}, {"jpeg_quality": 90}, plan))
     _wait(jm)
     j = jm.last(("t", "w"))
     assert j.state == "done", j.error
-    res = json.loads((BakeStore(tmp_path).final_dir("write_frames", "hw") / "result.json").read_text())
+    res = json.loads((BakeStore(tmp_path).final_dir("pick_frames", "hw") / "result.json").read_text())
     c = res["outputs"]["frames"]["captures"][0]
     assert c["names"] == ["000000.jpg", "000010.jpg", "000020.jpg"] and (c["width"], c["height"]) == (64, 48)
-    assert (BakeStore(tmp_path).final_dir("write_frames", "hw") / c["dir"] / "000010.jpg").is_file()
-    assert not BakeStore(tmp_path).partial_dir("write_frames", "hw").exists()
+    assert (BakeStore(tmp_path).final_dir("pick_frames", "hw") / c["dir"] / "000010.jpg").is_file()
+    assert not BakeStore(tmp_path).partial_dir("pick_frames", "hw").exists()

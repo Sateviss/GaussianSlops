@@ -1,8 +1,8 @@
-# Blender plugin: plan (draft 4, 2026-12-02)
+# Blender plugin: plan
 
-A plan for re-implementing the S25 video → COLMAP → Gaussian splat pipeline as a **Blender 5.3 add-on**:
-every step is a node in a custom node editor, and nodes can be **baked** (run once, cached on disk,
-marked stale when an input or setting changes). Written for a future agent; nothing is built yet.
+The design of the video/photos → COLMAP → Gaussian splat pipeline as a **Blender 5.3 add-on**: every step
+is a node in a custom node editor, and nodes can be **baked** (run once, cached on disk, marked stale when an
+input or setting changes). Written for a future agent; what is built so far is listed in `README.md` (Status).
 
 **End goal (shapes the whole design):** build a static scene once (sparse model, dense points, splats), then
 **add brand-new videos later, place them quickly using the scene's geometry, and produce animated splats, or at
@@ -10,16 +10,16 @@ least animated point clouds, of what moves in them.** The static pipeline (§7) 
 time dimension. Design every link and node so it can carry time where it makes sense.
 
 Read first:
-- `CLAUDE.md`: machine, ground rules, and the **S25 lessons** (numbers measured on real captures).
+- `CLAUDE.md`: machine, ground rules, and the **lessons from real captures** (measured numbers).
   Most still apply; the ones the plugin must keep are repeated in §9 below.
 - `notebooks/*.py`: the marimo notebooks are the **reference implementation**. They were a step for
   figuring out how the pipeline works and are not kept in sync with the plugin, but every algorithm
   below exists there as a function (names given per node). Port from them; don't reinvent.
-- `docs/colmap_s25_splat_conversation.md`: history of the COLMAP settings ("chat §N").
+- `docs/colmap_settings_conversation.md`: history of the COLMAP settings ("chat §N").
 
 Ground rules that still hold: ask before installing packages; prefer built-in COLMAP / Blender / library
 features over custom machinery; when something is hard or needs custom code, explain why and offer the
-built-in options first; the user tests on their own S25 captures (don't synthesize test videos).
+built-in options first; the user tests on their own captures (don't synthesize test videos).
 
 ---
 
@@ -42,12 +42,15 @@ built-in options first; the user tests on their own S25 captures (don't synthesi
 | 13 | Training preview | Render vs photo in the Image Editor every few seconds; splat snapshot into the viewport on demand (native splats render slowly). |
 | 14 | Link types | **Cameras** and **Points** are separate link types (no combined "model" link). |
 | 15 | Masks | First-class **Masks** link; generated (mirror, shape), drawn (Blender's built-in **Mask** data-blocks), or imported; attached with an **Apply masks** node; a general **Undistort** node accepts frames, depth maps and masks. |
-| 16 | Inputs | No "Scene" node. One **Media** node per input (a file or a directory), then optionally **Detect EXIF**, then **Attach intrinsics** (from EXIF, or a static value typed on the node). One COLMAP camera per Media node (per device + resolution group inside a photo folder). |
-| 17 | Filters | Every filter is its **own single-purpose node** (reprojection error, view count, triangulation angle, camera bounds, k-NN outlier, mirror ghost, votes, isolation, opacity, …), chained as needed. |
+| 16 | Inputs | No "Scene" node. One **Media** node per input (a file or a directory) with two outputs: **Videos** (→ Frame Scores → Pick Frames, whose bake writes the picked frames) and **Photos** (already Frames, no picking). **Detect EXIF** and **Attach Intrinsics** act on **Frames**, after the expensive decode, so changing a focal never re-scores videos. One COLMAP camera per capture (per device + resolution group inside a photo folder). |
+| 17 | Filters | **Measure → Array → Compare → Filter**: each criterion is a measure node that outputs an **Array** per element (reprojection error, view count, triangulation angle, distance to the camera area, k-NN distance, mirror-ghost share, votes, isolation, opacity, …); the math nodes turn Arrays into a true/false Selection; one generic **Filter** node per data type keeps the selected elements. Common recipes ship as node-group presets ("Reprojection error filter" = measure + Compare + Filter), so the one-node convenience stays (§7 Filters). |
 | 18 | Node UI | Result-changing parameters are **sliders** on the node (dropdowns for choices, checkboxes for switches). **Performance tuning** (batch/chunk sizes, threads, prefetch, RAM cache, spill-to-disk limits) sits in a collapsible **Performance** section inside the node, with machine-wide defaults in the add-on preferences. Performance settings never change the result, so they are **not hashed**. |
 | 19 | 4D | The scene is a static reference; new videos ("shots") are **localized against it** (scene poses fixed) and turned into **per-frame point clouds**, then **animated splats** over the frozen scene splats. Time is a property of handles, not a separate pipeline (§13). |
 | 20 | Modules | Reusable **modules** = node groups: **Place media** (a new video or new photos, localized against the scene), **4D points**, **4D splats**, and the static stages too. A **Scene output** node bundles the finished scene into one **Scene** link, so a module needs one wire for the whole scene. Adding a new video = a Media node + module instances (§14). |
 | 21 | Manual poses | An **Edit cameras** node can sit on any Cameras link: poses are edited as Blender cameras over the frame and the scene's points, stored as per-frame corrections in the .blend, and can be refined automatically from the manual start (§15). |
+| 22 | Arrays | **Array** is a basic link type: one number (float, int or bool) per element of a **domain** (every decoded video frame, every written frame, every camera, every point, every splat), split into groups (one per capture, or one for all). The Array records its domain, so mixing Arrays of different data is an error, never a silent misalignment. Math nodes work on Arrays per element (§5 Arrays). |
+| 23 | Joining | Consumers take **one** input of a data type; a **Combine** node joins several (Combine Frames, Merge pairs, Merge points, Combine masks, …), like Geometry Nodes' Join Geometry. One combined link then feeds every consumer (Features, pairs, Undistort, Training set) with one wire each. Multi-input sockets remain only on nodes that read several sources once (Frame Scores: several Media). |
+| 24 | Names | Node, socket and setting names in **Title Case**, like Blender's own nodes ("Frame Scores", "Pick Frames", "Frames per Second"). Every socket and setting has a **tooltip** (socket `description`, property `description`); status messages stay sentence case. |
 
 ---
 
@@ -96,13 +99,19 @@ Blender 5.3 (add-on, pure bpy, no heavy deps)          Worker Python env (prefer
 
 - **Handle**: every link carries a small JSON handle, never the data: `{type, path(s), hash, space, …}`.
 - **Hash** (Merkle style): `hash(node type, node version, settings that change the result, input handles' hashes)`.
+  Each **output** has its own hash, by default `hash(node hash, output name)`. A node whose outputs depend on
+  different parts of its settings hashes each output from its own part only (Media: Videos from the video files,
+  Photos from the photo files), so adding a photo doesn't re-score the videos. A linked **Array** counts by its
+  hash like any input.
   Settings applied after the fact ("instant" settings: thresholds, display) are *not* hashed, and neither
   are **performance settings** (§8): a different batch size or spill limit must give the same result, so
   it must not invalidate a bake. A setting that does change the result (stride, image size, every N-th
   frame, max features) is a normal parameter even if it is mostly about speed.
 - **Node kinds**
   - *Baked*: runs a worker, writes `bakes/<node type>/<hash>/`. States: **missing / stale / queued /
-    running (progress) / baked / failed**. Shown as node colour + status line.
+    running (progress) / baked / failed**. Shown as node colour + status line. A baked node may decide its
+    work in Blender (`job_plan`, handed to the worker in `job.json`) and show it live before baking
+    (`preview`): Pick Frames picks in Blender, shows "N of M frames" while stale, and its bake only writes.
   - *Lazy*: no worker, no folder; computes its output handle instantly (e.g. Select cameras, Align,
     Apply masks, Combine masks). Still contributes to downstream hashes.
   - *Light*: cheap computation cached in a small file (kept-index lists of point filters, etc.); preview
@@ -139,10 +148,10 @@ Blender 5.3 (add-on, pure bpy, no heavy deps)          Worker Python env (prefer
 
 | Link | Contents | Notes |
 |---|---|---|
-| Media | one or more captures: a video, or a set of photos; ffprobe info, optional EXIF, optional intrinsics | from Media; Detect EXIF and Attach intrinsics add to it. A photo Media plugs straight into a Frames socket |
-| Frame scores | per video frame: time, sharpness | decoded once, no pixels kept |
-| Frame list | chosen frames (video + index, or photo path) | |
-| Frames | per-frame images + **space** (§6) | raw or undistorted |
+| Media | one or more videos; ffprobe info (size, fps, duration, rotation, HDR, container tags) | Media's Videos output |
+| Video Frames | every decoded frame of one or more videos: capture, index, time; no pixels | Frame Scores. The domain of its Arrays (Sharpness) |
+| Array | one number per element of a domain, per group; float / int / bool (§5 Arrays) | Sharpness, measures, math nodes. Drawn as a diamond socket |
+| Frames | per-frame images (files) per capture + **space** (§6); optional EXIF and intrinsics per capture | Pick Frames (its bake writes them), Media's Photos, Combine Frames; Detect EXIF and Attach Intrinsics add to it |
 | Database | COLMAP database (features ± matches) | Match makes a copy |
 | Pairs | list of image pairs | from pair nodes, mergeable |
 | Cameras | intrinsics, poses, frame names, **coordinate frame** (root model id + similarity transform), optional subset | |
@@ -153,10 +162,41 @@ Blender 5.3 (add-on, pure bpy, no heavy deps)          Worker Python env (prefer
 | Depth maps | per-frame depth (± normals) + space | 0 = no data |
 | Masks | per-frame regions + space | resampled to the consumer's size. A mask is just a region; the consuming node says what it does with it (Apply masks: ignore; Per-frame points: keep only) |
 | Neighbours | per frame: most covisible frames | from Covisibility |
-| Votes | per point: agree / see-past counts | from Multi-view votes |
 | Training set | frames + cameras + masks + held-out split | |
 | Splats | Gaussian parameters (PLY / checkpoint) + coordinate frame | |
 | Scene | bundle of a finished scene: matched Database, aligned Cameras (with intrinsics per device), filtered sparse Points, cleaned dense Points, final Splats, Planes, Shapes, coordinate frame | from Scene output; modules unpack what they need |
+
+### Arrays
+
+An Array is the plugin's equivalent of a Geometry Nodes field evaluated on a domain: values without the data
+they describe, tied to it by the domain's identity.
+
+- **Handle**: `{type: "array", domain: <hash of the defining handle>, dtype, groups: [{id, n, file, key}]}`. The
+  values sit in `.npz` files in the bake folder of the node that measured them (no JSON lists of millions of
+  numbers). Arrays computed in Blender (math nodes) live in memory and are written into the consuming job's own
+  folder (`<bake>/inputs/`) when a worker needs them.
+- **Domain**: the hash of the handle whose elements the values belong to (Frame Scores' Video Frames, a Points
+  handle, a Cameras handle). A node that changes the element set (a filter, Pick Frames, a merge) starts a new
+  domain; Arrays measured on the old one no longer fit and say so on the node.
+- **Groups**: one per capture for frame and camera domains, one (`all`) for points and splats, so per-video
+  arrays stay per video ("arrays of arrays") and a sharpness median per video makes sense.
+- **Math nodes** (Math, Compare, Clamp, Map Range, Boolean Math, Switch, Float to Integer) work per element when
+  an Array is linked: numbers broadcast, two Arrays must share domain and group sizes, the result is an Array on
+  the same domain. Their sockets are drawn as diamond-with-dot (number or Array), Array sockets as diamonds,
+  as Geometry Nodes draws fields. A single-number setting (Pick Frames' fps) refuses an Array with an error on
+  the node.
+- **Consumers**: Pick Frames (Selection), Filter nodes (Selection = a bool Array), the Viewer (summary per group, the
+  worker's plot if there is one; Points coloured by an Array through the point-display modifier, §8).
+- **Measures**: nodes that compute an expensive per-element number output it as an Array (Frame Scores:
+  Sharpness; Point metrics: reprojection error, view count, triangulation angle; Multi-view votes: Agree and
+  See-past; Isolation; …). Cheap per-element measures can be Array outputs of the data node itself (Splats:
+  opacity, scale).
+- **Rolling Statistic**: median / mean / minimum / maximum over a window of neighbouring elements, per group
+  (per video for frame Arrays). It is what the blur test needs: Sharpness ≥ blur ratio × Rolling Median of
+  Sharpness, so the test is three nodes instead of settings hidden inside Pick Frames.
+- Later, if needed: **Statistic** (percentiles → a number), **Sample by time** (an Array on one video's frames
+  read at another domain's times), a **Time** Array output on Frame Scores (then Start/End become Compare
+  nodes too).
 
 **Time.** Every per-frame item carries a **timestamp**: capture start (container `creation_time`, or a Sync
 offset, §13) + frame time. Frames, Cameras, Depth maps and Masks are per-frame already. Points and Splats can be
@@ -212,7 +252,7 @@ Cameras it belongs to (raw with distortion, or undistorted pinhole) and the size
   - Verified in pycolmap 4.2.1: `undistort_camera`, `undistort_image`, `undistort_images`,
     `Camera.cam_from_img`, `Camera.img_from_cam`, `ImageReaderOptions.mask_path` / `camera_mask_path`.
 - Optional later: draw manual masks on the **original video** in the Movie Clip Editor (smooth 60 fps) and
-  sample them at the extracted frames' times (Write frames knows each frame's source index).
+  sample them at the extracted frames' times (Pick Frames records each frame's source index).
 
 ---
 
@@ -224,21 +264,27 @@ objects/data-blocks. "Ref" = function(s) in the notebooks to port.
 ### Input & frames
 | Node | Kind | In → Out | Notes / ref |
 |---|---|---|---|
-| Media | Li | file or directory → Media | one node per input: a video file, a photo, or a folder of photos (file picker / folder picker). ffprobe info cached; shows resolution, fps, duration, rotation, HDR warning. Ref: `probe_video` (01) |
-| Detect EXIF | Li | Media → Media (+ EXIF) | optional. Reads make, model, focal length (mm and 35 mm equivalent), resolution; groups a photo folder by device + resolution (one camera each). Videos carry make/model at most, no focal. Ref: `read_exif`, `equiv_35mm` |
-| Attach intrinsics | L | Media → Media (+ intrinsics) | mode **From EXIF** (needs Detect EXIF upstream, error otherwise) or **Static**: camera model (dropdown), focal as factor × long side (slider; S25 video ≈ 0.67, ≈ 0.73 stabilised) or fx/fy, principal point = centre of the actual frame by default; "lock intrinsics" checkbox. Shows the 35 mm equivalent. Without this node COLMAP's own default applies (1.2 × long side) |
-| Frame scores | B | Media (videos, any number) → Frame scores | decode each video once, sharpness per frame, no pixels kept. Ref: `score_frames` |
-| Pick frames | Li | Frame scores → Frame list | sharpest frame per 1/N s (slider, default 5 fps), blur ratio, window; live strip plot. Ref: `sample_frames` |
-| Write frames | B | Frame list → Frames (raw) | writes only chosen frames; intrinsics carried from the Media. Ref: `write_frames` |
+| Media | Li | file or directory → **Videos** (Media) + **Photos** (Frames) | one node per input: a video file, a photo, or a folder (file picker / folder picker). ffprobe info cached; shows resolution, fps, duration, rotation, HDR warning. Each output hashes only its own files. Ref: `probe_video` (01) |
+| Frame Scores | B | Videos (any number of Media) → **Video Frames** + **Sharpness** (Array) | decode each video once: every frame's time, and its sharpness (variance of the Laplacian on a half-size grey copy) as an Array on Video Frames; no pixels kept; a sharpness plot per video. Ref: `score_frames` |
+| Pick Frames | B | Video Frames + Selection (bool Array, optional) → Frames (raw) | one frame per 1/N s (slider, default 5 fps) among the selected frames. **Per Interval**: any selected frame within each interval, the one nearest its middle (static scenes: a blurry frame is replaced by a sharp neighbour); **Even Steps**: only the frame at each step, steps whose frame isn't selected are left out (4D shots). The blur test is the Selection, built from nodes: Sharpness ≥ blur ratio (0.6) × **Rolling Median** (31 frames) of Sharpness (Rolling Statistic → Math Multiply → Compare). The pick runs in Blender, so the node shows "N of M frames" live while stale; **Bake** decodes the video once more and writes only those frames as JPEGs (the worker gets the picked indices as its job plan, §3). Ref: `sample_frames`, `write_frames` |
+| Combine Frames | L | Frames (any number) → Frames | joins Pick Frames outputs and Media photos (and other Combines); each capture stays its own capture and camera; duplicate capture ids or mixed spaces are errors |
+| Detect EXIF | Li | Frames → Frames (+ EXIF) | optional. Reads make, model, focal length (mm and 35 mm equivalent), resolution; groups a photo capture by device + resolution (one camera each). Video frames carry the container's make/model at most, no focal. Ref: `read_exif`, `equiv_35mm` |
+| Attach Intrinsics | L | Frames → Frames (+ intrinsics) | per capture (list on the node, or "all"): mode **From EXIF** (needs Detect EXIF upstream, error otherwise) or **Static**: camera model (dropdown), focal as factor × long side (slider; a phone's main camera ≈ 0.67, ≈ 0.73 stabilised) or fx/fy, principal point = centre of the actual frame by default; "lock intrinsics" checkbox. Shows the 35 mm equivalent. Without this node COLMAP's own default applies (1.2 × long side) |
 
-Media, Frames and the nodes between them may carry **several captures** (multi-input sockets); each capture
-keeps its own intrinsics and becomes its own COLMAP camera. Use separate chains when captures need different
-settings (e.g. a different fps).
+Typical chain:
+```
+Media ─Videos→ Frame Scores ─Video Frames──────────────────────────────────────────→ Pick Frames ─┐
+                            └─Sharpness─┬→ Rolling Median → × blur ratio ─→ Compare ≥ → (Selection)  ├→ Combine Frames → Attach Intrinsics → Features, …
+                                        └───────────────────────────────────↗                       │
+      ─Photos───────────────────────────────────────────────────────────────────────────────────────┘
+```
+Every link may carry **several captures**; each keeps its own intrinsics and becomes its own COLMAP camera.
+Use separate chains when captures need different settings (e.g. a different fps), and join them with Combine Frames.
 
 ### Sparse reconstruction (COLMAP binary)
 | Node | Kind | In → Out | Notes |
 |---|---|---|---|
-| Features | B | Frames (any number; photo Media allowed) (+ Masks) → Database | `feature_extractor`, one camera per capture (intrinsics from Attach intrinsics). Reader options are per call, so differing intrinsics → one call per capture. Sliders: max image size, max features (8192); DSP-SIFT checkbox. Fresh DB per hash |
+| Features | B | Frames (one link; Combine Frames joins captures) (+ Masks) → Database | `feature_extractor`, one camera per capture (intrinsics from Attach intrinsics). Reader options are per call, so differing intrinsics → one call per capture. Sliders: max image size, max features (8192); DSP-SIFT checkbox. Fresh DB per hash |
 | Sequential pairs | Li | Frames → Pairs | within a capture; overlap must span ≥ 3 s of footage (warn) |
 | Vocab-tree pairs | B | Database → Pairs | loop detection / links between captures; COLMAP's vocab tree (auto-download URI). pycolmap 4.2.1 has `VocabTreePairGenerator` |
 | Exhaustive pairs | L | Frames (subset) → Pairs | e.g. only around a gap |
@@ -253,7 +299,7 @@ settings (e.g. a different fps).
 | Node | Kind | In → Out | Notes |
 |---|---|---|---|
 | Select cameras | L | Cameras → Cameras | by capture, every N-th, time range, list, held-out, invert. Replaces "captures" in training and the PatchMatch subset |
-| Find lost cameras | Li | Cameras → camera selection | jump from neighbouring frames; percentile-based (§9). Ref: lost-cams cell in 01 §6c |
+| Find lost cameras | Li | Cameras (+ Points) → Jump + Points seen (Arrays on Cameras) | jump from neighbouring frames, points per frame; percentile-based (§9); Compare → selection for Register images. Ref: lost-cams cell in 01 §6c |
 | Register images | B | Database + Cameras + Points + selection → Cameras + Points | PnP into a fixed model (`image_registrator`). Replaces 01 §6c's custom `IncrementalMapper` loop; no global retriangulation/BA (that OOM-killed at 19 GB on 7000 frames) |
 | Triangulate | B | Database + Cameras → Points | poses fixed (`point_triangulator`; pycolmap `triangulate_points`). Also after pose-refined training |
 | Edit cameras | L, O | Cameras (+ Points, Frames) → Cameras | manual pose corrections over the frame, per-frame refine; see §15 |
@@ -261,29 +307,34 @@ settings (e.g. a different fps).
 | Detect markers | B | Frames → Markers | ArUco (`DICT_6X6_250` default). Ref: `detect_aruco`, `detect_markers` |
 | Align | L, O | Cameras (+ Points) + empty **or** Markers (+ tag picks) → Cameras (+ Points) | gizmo empty, or 1 tag = its axes, several = plane through them. Ref: `auto_upright`, `triangulate_corners`, `tag_frame` |
 | Scale from markers | L | Cameras + Markers + tag size → Cameras (+ Points) | average measured side = printed size (70 mm default). Ref: `marker_sides` |
-| *Point filters* | Li | Points (+ …) → Points | one node per criterion, chained; each computes its own measure (cached per input hash) and applies its sliders instantly; removed points previewed red; info line "kept N of M". See the list below |
+| *Measures + Filter* | Li / B | Points (+ …) → Array(s); Points + Selection → Points | measure nodes output Arrays; Compare / Boolean Math build the Selection instantly; Filter keeps it; removed points previewed red; info line "kept N of M". See Filters below |
 | Mirrors | L, O | plane collection + Cameras + Points → Planes | **Snap to wall** button (SVD fit to points around the edge, ref `snap_mirror`); normal turned to the reflecting side from the cameras (`orient_mirror`) |
 | Shapes | L, O | collection of boxes / ellipsoids / cylinders → Shapes | |
 | Crop points | Li | Points + Shapes → Points | removes points inside. Ref: `inside_cutouts` |
 
-### Filters (each its own node)
-| Node | Works on | Sliders / inputs | Ref |
-|---|---|---|---|
-| Reprojection error filter | Points with tracks + Cameras | max error (px) | `point_metrics` |
-| View count filter | Points with visibility (SfM tracks or fusion `.vis`) | min views per point | `point_metrics` |
-| Triangulation angle filter | Points with tracks + Cameras | min angle (°) | `point_metrics` |
-| Camera bounds filter | Points + Cameras | margin around the camera area; 1st–99th percentile, never min/max | prune "crop" in 01 |
-| k-NN outlier filter | Points (also Splats centres) | k neighbours, std ratio | `knn_mean_distance` |
-| Mirror ghost filter | Points with visibility + Cameras + Planes | share of observers that see it through a mirror | `through_mirror`, `mirror_ghosts` |
-| Vote filter | Points + Votes | min agreeing frames, max see-past % | 02 step 3 |
-| Crop points / Crop splats | Points or Splats + Shapes | inside/outside | `inside_cutouts` |
-| Isolation filter | Splats | k neighbours (dropdown 10/20/30), std ratio (2.0) | `isolation_scores` |
-| Opacity filter | Splats | min opacity (0.05) | 03 §6 |
-| Find lost cameras | Cameras (+ Points) | max jump, min points per frame | 01 §6c |
-| Pick frames | Frame scores | fps, blur ratio, window | `sample_frames` |
+### Measures and filters (decision 17)
+A criterion = a **measure** node (outputs Arrays on the data's domain) + math nodes (a bool Selection) + one
+generic **Filter** node per data type. Expensive measures are baked and cached per input hash; Compare and
+Filter run instantly, so sliders preview live. Each recipe ships as a node-group preset with the familiar name.
 
-Expensive measures that several filters or sliders reuse get their own baked node (Multi-view votes);
-cheap ones live inside the filter.
+| Measure | Works on → Arrays | Typical selection | Ref |
+|---|---|---|---|
+| Point metrics | Points with tracks + Cameras → Reprojection error (px), View count, Triangulation angle (°) | error ≤ 2, views ≥ 3, angle ≥ 2 | `point_metrics` |
+| Distance to cameras | Points + Cameras → distance outside the camera area (1st–99th percentile box, never min/max) | ≤ margin | prune "crop" in 01 |
+| k-NN distance | Points or Splats → mean distance to k neighbours | ≤ mean + std ratio × std (Statistic node) | `knn_mean_distance` |
+| Mirror ghosts | Points with visibility + Cameras + Planes → share of observers seeing it through a mirror | ≤ share | `through_mirror`, `mirror_ghosts` |
+| Multi-view votes | Points + Depth maps + Cameras → Agree (count), See past (share) | agree ≥ N and see-past ≤ X % | `multiview_votes` |
+| Inside shapes | Points or Splats + Shapes → inside (bool) | not inside | `inside_cutouts` |
+| Isolation | Splats → isolation score (k = 10/20/30) | ≤ std ratio (2.0) | `isolation_scores` |
+| Splat attributes | Splats → Opacity, Scale | opacity ≥ 0.05 | 03 §6 |
+| Find lost cameras | Cameras (+ Points) → Jump, Points seen | jump ≤ max, points ≥ min | 01 §6c |
+| Frame Scores | Videos → Sharpness | Sharpness ≥ 0.6 × Rolling Median (31) → Pick Frames' Selection | `sample_frames` |
+
+| Filter | In → Out | Notes |
+|---|---|---|
+| Filter Points | Points + Selection (bool Array on those Points) → Points | keeps visibility/tracks of the kept points; new domain |
+| Filter Splats | Splats + Selection → Splats | |
+| Select Cameras | Cameras + Selection (or the node's own capture / every N-th / time-range options) → Cameras | |
 
 ### Rasters & masks (§6)
 Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · Shape masks (B) · Combine masks (L) · Apply masks (L).
@@ -300,30 +351,35 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 | Prompt Depth Anything | B | Frames + Depth maps (hole-free prompt) → Depth maps | every frame or every N-th. Ref: `predict_prompted_depth` |
 | Merge depth | L | Depth maps… → Depth maps | priority order (e.g. own PatchMatch map first, then rendered points) |
 | Voxel fusion | B | Depth maps (+ masks) + Cameras → Points | stride, voxel size, min views; spills to 32 bucket files (§9). Ref: `backproject`, `voxel_key`, `per_frame_voxels`, `spill_voxels`, `fuse_bucket` |
-| Multi-view votes | B | Points + Depth maps + Cameras → Votes | agree within `tol` (5 %), see past by > `free` (10 %) with the 3×3 nearest test. GPU. Ref: `multiview_votes` |
-| Vote filter | Li | Points + Votes → Points | ≥ N agree, ≤ X % see past; instant |
-| Merge points | L | Points… → Points | union, keeps which source each point came from |
+| Multi-view votes | B | Points + Depth maps + Cameras → Agree + See past (Arrays on the Points) | agree within `tol` (5 %), see past by > `free` (10 %) with the 3×3 nearest test. GPU. Then Compare → Filter Points (instant). Ref: `multiview_votes` |
+| Merge points | L | Points (any number) → Points + Source (int Array) | union; Source = which input each point came from |
 
 ### Splats
 | Node | Kind | In → Out | Notes |
 |---|---|---|---|
 | Training set | L | Frames (undist., masks attached) + Cameras (+ held-out every N) → Training set | captures subset = Select cameras upstream |
 | Train gsplat | B | Training set + Points (init) **or** Splats (fine-tune) (+ Planes, mirror mode) → Splats + Cameras (refined if pose opt) + metrics | MCMC, SelectiveAdam, dense-init scale 1.0, streaming frame loader (§9). Live preview. Ref: `make_views`, `init_splats`, `make_trainer`, `train`, `render`, `evaluate`, `behind_mirrors`, `pose_correction`, `load_frame`, `read_splat_ply` |
-| Isolation filter, Opacity filter, Crop splats | Li | Splats → Splats | chat §19 floater cleanup as separate filters (see Filters) |
+| Isolation, Splat attributes, Inside shapes → Filter Splats | Li | Splats → Splats | chat §19 floater cleanup as measure + Compare + Filter (see Measures and filters) |
 | Export splats | B | Splats + axis convention (Y-down / Z-up / Y-up, yaw) + format → file | rotates positions, quaternions **and SH** (fit per export with `gsplat.spherical_harmonics`). Ref: `rotate_splats`, `orientation_matrix` |
 
 ### Utility
-- **Viewer**: shows whatever is plugged in. Cameras → frustums (sized from 1st–99th percentile of the camera
+- **Values and math**: Value, Integer, Boolean; Math, Clamp, Map Range, Compare, Boolean Math, Switch, Float to
+  Integer, on numbers or per element on Arrays (§5 Arrays); Rolling Statistic on Arrays. A linked number hashes
+  like the same typed number.
+- **Viewer**: shows whatever is plugged in; Arrays as a summary per group (count, min / median / max, or the
+  share of true) plus the measuring worker's plot. Cameras → frustums (sized from 1st–99th percentile of the camera
   spread); Points → PointCloud object (Import PLY / geometry nodes); Splats → Blender 5.3 native splats
   (import from PLY; no export in 5.3); Frames / Depth maps / Masks → Image Editor with a frame slider.
-- **Frame** (Blender's own frame node) to group sections.
+- **Frame** and **Reroute** (Blender's own layout nodes, Add → Layout): the evaluation follows reroutes and ignores
+  frames.
 
 ### Patterns used to split nodes (apply to new steps too)
-1. **One filter per criterion**, chained; an expensive shared measure gets its own baked node and the filter
-   stays instant: Frame scores → Pick frames; Multi-view votes → Vote filter.
+1. **Measure → Array → select → filter**: the expensive measure is its own (baked) node with Array outputs,
+   selection and filtering stay instant: Frame Scores (Sharpness) → Rolling Median + Compare → Pick Frames; Multi-view votes (Agree,
+   See past) → Compare → Filter Points.
 2. **COLMAP building blocks instead of one big step**: pairs → match; map; register; triangulate; bundle adjust.
-3. **Generic geometry ops reused across types**: Select cameras, Align/Scale (coordinate frames), Crop
-   (points, splats, masks by Shapes), Merge (pairs, points, depth maps, masks).
+3. **Generic ops reused across types**: Select cameras, Align/Scale (coordinate frames), Filter (points,
+   splats, cameras by a Selection), Combine / Merge (frames, pairs, points, depth maps, masks).
 4. **Depth building blocks**: render points, monocular depth, fill, prompt, merge, fuse: the notebooks'
    "Prompt depth" step is Covisibility → Render points + Monocular depth → Fill depth → Prompt Depth Anything.
 5. **Edited things are Blender objects** feeding a lazy node (Mirrors, Shapes, Align, Manual masks).
@@ -333,6 +389,9 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 ## 8. Blender-side UI
 
 - Node editor "Splatting"; each node: settings, status line, Bake / Free / Cancel, log tail in the sidebar.
+- **Names and tooltips**: Title Case for node, socket and setting names; every socket has a tooltip (socket
+  `description`) and every setting a property `description` saying what it does, its unit and its usual value.
+  Saved trees pick up renamed labels and tooltips on file load.
 - **Parameters**: every result-changing number is a slider (`layout.prop(..., slider=True)`, Int/Float
   properties with soft ranges and units: px, mm, %, °), choices are dropdowns (EnumProperty), switches are
   checkboxes. Defaults = the values the notebooks settled on (their `mo.ui.slider` defaults and saved settings).
@@ -350,7 +409,7 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   | Multi-view votes | points per GPU chunk (2²³), frames read ahead |
   | Train gsplat | frames read ahead (8), loader threads (4), mirror keep-out chunk (2¹⁷), preview interval |
   | k-NN / Isolation filters | query chunk (500 k), threads |
-  | Frame scores, Write frames | decoder threads |
+  | Frame Scores, Pick Frames | decoder threads |
 - Objects: mirror planes (plane objects in a "Mirrors" collection), cut-out shapes (empties or primitive
   meshes in a "Cut-outs" collection), alignment empty. Real gizmos, snapping, undo, Ctrl-C/V.
 - Mask drawing: capture frames loaded as an image sequence clip; Blender Mask data-block per capture.
@@ -364,8 +423,8 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   cloud, time. Its look comes from a **Geometry Nodes modifier** the add-on ships ("Splatting point display"),
   whose inputs appear as sliders in the Modifier panel:
   - point size (Set Point Radius; fixed in mm, or scaled by distance to the nearest neighbour);
-  - colour by: photo colour, any attribute through a colour ramp (error, view count, votes, height, time), or a
-    flat colour per source cloud;
+  - colour by: photo colour, any attribute through a colour ramp (error, view count, votes, height, time, any
+    Array on the points), or a flat colour per source cloud;
   - show only: attribute ranges (e.g. view count ≥ 3) and a clip box or section plane, as live previews that
     don't touch the bake (the filter *nodes* are what change the data);
   - shape: native points, or instanced discs/cubes for a different look.
@@ -418,17 +477,18 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 
 0. **Setup**: add-on skeleton (extension manifest), preferences, Check setup; worker package skeleton; worker env
    on Windows incl. gsplat (verify first, ask before installing).
-1. **Bake engine end-to-end** with the first nodes: Media → Frame scores → Pick frames → Write frames → Viewer
-   (Image Editor). Proves subprocess jobs, hashes, stale/baked states, queue, cancel, logs, orphaned bakes.
-2. **SfM**: Detect EXIF, Attach intrinsics, Features, pair nodes, Match, Global/Incremental mapper, Model stats, Viewer for
-   Cameras/Points. Coordinate frames in handles.
+1. **Bake engine end-to-end** with the first nodes: Media (Videos + Photos) → Frame Scores (Video Frames +
+   Sharpness) → Pick Frames (bake writes the frames) → Combine Frames → Viewer (Image Editor). Proves subprocess jobs,
+   hashes, stale/baked states, queue, cancel, logs, orphaned bakes, Arrays and the math nodes on them.
+2. **SfM**: Detect EXIF, Attach Intrinsics (on Frames), Features, pair nodes, Match, Global/Incremental mapper,
+   Model stats, Viewer for Cameras/Points. Coordinate frames in handles.
 3. **Model editing**: Select cameras, Find lost cameras, Register images, Triangulate, Bundle adjust, Detect
-   markers, Align, Scale, the point filters, Mirrors, Shapes, Crop points.
+   markers, Align, Scale, Point metrics + Filter Points (+ the preset groups), Mirrors, Shapes.
 4. **Rasters & masks**: Undistort (frames, masks, depth), Manual masks (decide rasteriser), Masks folder,
    Mirror masks, Shape masks, Combine, Apply.
 5. **Dense**: Covisibility, PatchMatch, COLMAP fusion, Render points, Monocular depth, Fill depth, Prompt
-   Depth Anything, Merge depth, Voxel fusion, Multi-view votes, vote filter, Merge points.
-6. **Splats**: Training set, Train gsplat (+ preview, snapshot), Isolation / Opacity / Crop splats filters, Export.
+   Depth Anything, Merge depth, Voxel fusion, Multi-view votes (+ Filter Points), Merge points.
+6. **Splats**: Training set, Train gsplat (+ preview, snapshot), Isolation / Splat attributes + Filter Splats, Export.
 7. **Polish**: plots, docs, node presets (a default tree for a new scene).
 8. **4D point clouds** (§13): Features "add to database", retrieval pairs against the scene, Register images
    with scene poses fixed, Smooth camera path, Sync videos, Change mask, Per-frame points, Temporal filter,
@@ -450,9 +510,11 @@ where they exist (point counts, registered frames, PSNR).
   (The Windows `colmap.exe` 4.2.1 CUDA build is in `tmp/colmap/`.)
 - Whether sequential matching's built-in loop detection is reproduced well enough by Sequential pairs +
   Vocab-tree pairs, or Match should also offer COLMAP's own sequential matcher as a mode.
-- Write frames cost: it decodes the video a second time (seeking to chosen frames). If too slow, fuse
-  Frame scores + Write frames into one bake that keeps the sharpest frame per interval in memory, as the
-  notebooks do (Pick frames would then be a setting of that bake).
+- Pick Frames' bake decodes the video a second time (grabbing up to the last chosen frame). If too slow,
+  fuse it with Frame Scores into one bake that keeps the sharpest frame per interval in memory, as the
+  notebooks do (picking would then be a setting of that bake and lose its live count).
+- Arrays on millions of points: element-wise math in Blender's numpy is fast, but loading a 3 M-float `.npz`
+  per redraw is not; the in-memory cache by hash covers it. Check memory with several point Arrays alive.
 - Blender 5.3 Python API: importing splats (operator / data API), PointCloud attributes for large clouds
   (millions of points), Mask data-block rasterisation from Python (compositor Mask node per frame vs own
   spline rasteriser), image-sequence clips from frame folders (needs sequential numbering).
@@ -465,7 +527,7 @@ where they exist (point counts, registered frames, PSNR).
   frame number (Scene Time → Value to String → Join Strings → Path), whether it re-reads per frame fast enough;
   a frame-change handler that swaps the object's data; an Alembic / point cache the add-on writes. Same
   question for animated native splats (does the PLY import node yield the 5.3 splat type?).
-- Sync from file data on S25 footage: does `creation_time` mark the start or the end of the recording; are
+- Sync from file data on phone footage: does `creation_time` mark the start or the end of the recording; are
   file-name times local time or UTC; how far apart two phones' clocks really are (measure with a clap).
 - Camera editing: camera background images playing an image sequence in sync with the timeline; principal point
   via camera `shift_x/shift_y`; how many keyframes/objects stay responsive (7000-frame captures).
@@ -500,9 +562,9 @@ geometry, no new global reconstruction) and per-frame depth, which the scene can
 each new frame are already measured: render the scene's points into it, as Render points does).
 
 ### Placing a new video ("shot")
-1. **Media → Attach intrinsics** (reuse the device's intrinsics; the scene's refined values can be copied from
-   the scene Cameras with a "from cameras" mode) → **Pick frames** in **uniform mode** (fixed fps, e.g. 15 or 30;
-   sharpness picking breaks even time steps; Frame scores optional) → **Write frames**.
+1. **Media → Frame Scores → Pick Frames** in **Even Steps** mode (fixed fps, e.g. 15 or 30; sharpness picking
+   breaks even time steps; its bake writes the frames) **→ Attach Intrinsics** (reuse the device's intrinsics; the scene's
+   refined values can be copied from the scene Cameras with a "from cameras" mode).
 2. **Features** in **add to database** mode: appends the new frames to a *copy* of the scene's matched database
    (scene features and matches are reused, never recomputed).
 3. Pairs: **Sequential pairs** within the shot + **Vocab-tree pairs** in **against scene** mode (each new frame
@@ -541,7 +603,7 @@ each new frame are already measured: render the scene's points into it, as Rende
    an automatic segmenter. Masks are regions; here they mean "keep".
 4. **Per-frame points**: back-project each frame's depth inside the subject mask → one cloud per frame (timed
    Points). Static parts are not repeated; the scene provides them.
-5. **Temporal filter** (its own node, like the other filters): drop points that flicker (depth disagrees with
+5. **Temporal filter** (a measure, Flicker, + Filter Points, like the other filters): drop points that flicker (depth disagrees with
    the neighbouring ±N frames after motion), optional smoothing. With synced videos, also fuse the views of the
    same instant (Voxel fusion per time step).
 6. **Viewer** plays timed points on Blender's timeline over the static scene; **Export sequence** writes one PLY
@@ -570,8 +632,8 @@ each new frame are already measured: render the scene's points into it, as Rende
 ### New or changed nodes
 | Node | Kind | Change |
 |---|---|---|
-| Pick frames | Li | + uniform mode (fixed fps, no scores needed) |
-| Attach intrinsics | L | + "from cameras" mode (reuse the scene's refined intrinsics per device) |
+| Pick Frames | B | Even Steps mode (fixed fps, no Selection needed) |
+| Attach Intrinsics | L | + "from cameras" mode (reuse the scene's refined intrinsics per device) |
 | Features | B | + "add to database" mode (input: a scene Database; output: a copy with the new frames added) |
 | Vocab-tree pairs | B | + "against scene" mode (new frames × top-K scene frames) |
 | Register images | B | already: scene poses fixed |
@@ -579,7 +641,7 @@ each new frame are already measured: render the scene's points into it, as Rende
 | Smooth camera path | Li | new filter: pose outliers, interpolation of missing frames, optional every-N-th registration |
 | Change mask | B | new: depth in front of the static depth (slider) → Masks |
 | Per-frame points | B | new: depth + keep-masks + cameras → timed Points |
-| Temporal filter | Li | new filter: flicker across ±N frames |
+| Flicker | Li | new measure: per point, disagreement across ±N frames (Array) → Filter Points |
 | Train 4D splats | B | new: timed Points + frames + masks + frozen scene Splats → timed Splats (Stage A) |
 | Viewer, Export sequence | L / B | play and write timed Points / Splats |
 
@@ -595,15 +657,16 @@ there is no separate "new video" code path.
 - **Scene output** (lazy node at the end of the static tree): bundles the finished scene into one **Scene**
   link (matched database, aligned cameras + intrinsics per device, filtered sparse points, cleaned dense
   points, final splats, planes, shapes). Modules take a Scene input and unpack what they need.
-- **Place media** (Scene + Media → Cameras + Frames, timed): Attach intrinsics (from scene cameras) → Pick frames
-  (uniform fps) → Write frames → Features (add to scene DB copy) → Sequential pairs + Vocab-tree pairs (vs scene)
+- **Place media** (Scene + Media → Cameras + Frames, timed): Frame Scores → Pick Frames (uniform fps) →
+  Combine Frames (+ photos) → Attach Intrinsics (from scene cameras) → Features (add to scene DB copy) → Sequential pairs + Vocab-tree pairs (vs scene)
   → Match → Register images (scene poses fixed) → Smooth camera path → Undistort. **Photos use the same module**:
-  nodes marked "video only" (Pick frames, Sequential pairs, Smooth camera path) pass photos through unchanged;
+  photos take the Photos output past the video-only nodes (Frame Scores, Pick Frames), and Sequential pairs and
+  Smooth camera path pass photos through unchanged;
   each photo is one instant (EXIF `DateTimeOriginal`). Placed photos can also be fed back into the static
   scene (extra training views, densifying a corner the original walk-through missed).
 - **4D points** (Scene + placed Cameras + Frames (+ subject Masks) → timed Points): Render points → Monocular
-  depth → Fill depth → Prompt depth → Change mask (+ Manual masks) → Combine → Per-frame points → Temporal
-  filter. On photos it gives one point cloud per photo.
+  depth → Fill depth → Prompt depth → Change mask (+ Manual masks) → Combine → Per-frame points → Flicker →
+  Filter Points. On photos it gives one point cloud per photo.
 - **4D splats** (Scene + placed shot + timed Points + masks → timed Splats): §13 Stage A.
 - **Static modules**: the static pipeline can be grouped the same way (Sparse model, Fix & align, Undistort &
   masks, Dense points, Splats), so a scene's top level is about ten nodes; Tab into a module to tune it.

@@ -77,7 +77,7 @@ class SPLATTING_PT_bakes(_SplattingPanel, bpy.types.Panel):
 
 
 class SPLATTING_PT_orphans(_SplattingPanel, bpy.types.Panel):
-    bl_label = "Orphaned bakes"
+    bl_label = "Orphaned Bakes"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw(self, context):
@@ -132,21 +132,25 @@ def draw_statusbar(self, context):
 # ---- Add menu ----------------------------------------------------------------------------------
 
 MENU = [
-    ("Input & frames", "SplattingInputMenu", ["SplattingMediaNode", "SplattingFrameScoresNode",
-                                               "SplattingPickFramesNode", "SplattingWriteFramesNode"]),
-    ("Input values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),
+    ("Input & Frames", "SplattingInputMenu", ["SplattingMediaNode", "SplattingFrameScoresNode",
+                                               "SplattingPickFramesNode", "SplattingCombineFramesNode"]),
+    ("Input Values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),
     ("Math", "SplattingMathMenu", ["SplattingMathNode", "SplattingClampNode", "SplattingMapRangeNode",
                                    "SplattingCompareNode", "SplattingBooleanMathNode", "SplattingSwitchNode",
-                                   "SplattingFloatToIntNode"]),
+                                   "SplattingFloatToIntNode", "SplattingRollingNode"]),
     ("Utility", "SplattingUtilityMenu", ["SplattingViewerNode"]),
+    # Blender's own layout nodes: the evaluation follows reroutes and ignores frames.
+    ("Layout", "SplattingLayoutMenu", ["NodeFrame", "NodeReroute"]),
 ]
 
 
 def _menu_class(label, idname, node_ids):
     def draw(self, context):
         for nid in node_ids:
-            cls = getattr(bpy.types, nid, None)
-            op = self.layout.operator("node.add_node", text=cls.bl_label if cls else nid)
+            # Add-on node classes aren't attributes of bpy.types in Blender 5.3; ask RNA for them.
+            cls = bpy.types.Node.bl_rna_get_subclass_py(nid) or getattr(bpy.types, nid, None)
+            text = (getattr(cls, "bl_label", "") or cls.bl_rna.name) if cls else nid  # built-ins: RNA name
+            op = self.layout.operator("node.add_node", text=text)
             op.type = nid
             op.use_transform = True
 

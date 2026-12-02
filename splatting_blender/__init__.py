@@ -1,4 +1,4 @@
-"""Splatting: the S25 video → COLMAP → Gaussian splat pipeline as a bakeable node tree (BLENDER_PLAN.md).
+"""Splatting: video and photos → COLMAP → Gaussian splats as a bakeable node tree (BLENDER_PLAN.md).
 
 The add-on (this package) uses only bpy, numpy and the standard library; heavy work runs in worker
 subprocesses (`python -m splatting_worker <job.json>`) from the worker environment set in the preferences.
@@ -9,7 +9,10 @@ import bpy
 from . import engine, nodes, operators, prefs, runtime, sockets, tree, ui
 
 # Value socket variants are created while the node modules load, so collect sockets after importing them.
-_CLASSES = [*sockets.all_classes(), *tree.CLASSES, *nodes.CLASSES, *prefs.CLASSES, *operators.CLASSES, *ui.CLASSES]
+# The tree type registers last: registering a node class updates every tree of that type, and a tree whose
+# nodes aren't all defined yet crashes Blender when update() reads their sockets (enabling the add-on with a
+# Splatting tree in the open file).
+_CLASSES = [*sockets.all_classes(), *nodes.CLASSES, *prefs.CLASSES, *operators.CLASSES, *ui.CLASSES, *tree.CLASSES]
 
 
 def register():

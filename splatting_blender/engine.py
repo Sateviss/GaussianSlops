@@ -16,10 +16,11 @@ from pathlib import Path
 import bpy
 
 from . import prefs as P
+from .core import arrays
 from .core.bakes import BakeStore
-from .core.hashing import node_hash, output_hash
+from .core.hashing import node_hash
 from .core.jobs import JobManager
-from .sockets import convert_value, link_type_of
+from .sockets import accepts_array, convert_value, link_type_of
 
 TREE_IDNAME = "SplattingTreeType"
 WORKER_PROTOCOL = 1
@@ -168,23 +169,45 @@ class _Evaluator:
         return self.node(sock.node).outputs.get(sock.identifier)
 
     def inputs(self, n) -> tuple[dict, dict]:
-        """(data handles per input socket, values of parameter sockets)."""
+        """(data handles per input socket, values of parameter sockets). A parameter socket that takes
+        Arrays holds the Array handle itself when one is linked."""
         d, values = {}, {}
         params = n.param_ids()
         for s in n.inputs:
+            if not s.enabled:
+                continue
             links = _input_links(s)
             hs = [self.handle_from(source_socket(l)) for l in links]
             if s.identifier in params:
                 kind = link_type_of(s.bl_idname)
-                if links and (not hs or hs[0] is None or "value" not in hs[0]):
+                if not links:
+                    values[s.identifier] = convert_value(s.default_value, kind)
+                    continue
+                h = hs[0] if hs else None
+                if h is None:
                     raise NodeError(f"{s.name}: the linked node has an error")
-                values[s.identifier] = convert_value(hs[0]["value"] if links else s.default_value, kind)
+                if arrays.is_array(h):
+                    if not accepts_array(s.bl_idname):
+                        raise NodeError(f"{s.name} takes a single number, not an Array")
+                    values[s.identifier] = h
+                elif "value" in h:
+                    values[s.identifier] = convert_value(h["value"], kind)
+                elif not h.get("ready", True):
+                    values[s.identifier] = h  # an Array that isn't computed yet: wait for it
+                else:
+                    raise NodeError(f"{s.name}: the linked node has an error")
                 continue
             hs = [h for h in hs if h is not None]
+            if link_type_of(s.bl_idname) == "array":
+                for h in hs:
+                    if "value" in h:
+                        raise NodeError(f"{s.name} needs an Array, the linked node gives a single number")
             d[s.identifier] = hs if s.is_multi_input else (hs[0] if hs else None)
         return d, values
 
     def _eval(self, n, r: Result):
+        if n.outdated():
+            raise NodeError("saved by an older version of the add-on: add this node again (Shift A)")
         inputs, values = self.inputs(n)
         for sid in n.required_inputs:
             if not inputs.get(sid):
@@ -193,11 +216,12 @@ class _Evaluator:
         r.inputs, r.values = inputs, values
         in_hashes = {k: ([h["hash"] for h in v] if isinstance(v, list) else (v["hash"] if v else None))
                      for k, v in inputs.items()}
-        r.hash = node_hash(n.node_type, n.node_version, n.hashed_settings(values), in_hashes)
+        r.hash = node_hash(n.node_type, n.node_version, n.hashed_settings(hashable(values)), in_hashes)
         flat = [h for v in inputs.values() for h in (v if isinstance(v, list) else [v] if v else [])]
+        flat += [v for v in values.values() if isinstance(v, dict)]
         ready = all(h.get("ready") for h in flat)
-        not_ready = {s.identifier: dict(type=s.link_type, hash=output_hash(r.hash, s.identifier), ready=False)
-                     for s in n.outputs}
+        out_hashes = {s.identifier: n.output_hash(r.hash, s.identifier) for s in n.outputs}
+        not_ready = {sid: dict(type=n.outputs[sid].link_type, hash=oh, ready=False) for sid, oh in out_hashes.items()}
 
         if n.kind != "BAKED":
             if not ready:
@@ -212,7 +236,7 @@ class _Evaluator:
                 _light_cache[key] = (outs, info)
                 while len(_light_cache) > _LIGHT_CACHE_SIZE:
                     _light_cache.popitem(last=False)
-            r.outputs = {sid: dict(h, hash=output_hash(r.hash, sid), ready=True) for sid, h in outs.items()}
+            r.outputs = _with_domains({sid: dict(h, hash=out_hashes[sid], ready=True) for sid, h in outs.items()})
             r.info, r.state = info or {}, "ready"
             return
 
@@ -224,10 +248,13 @@ class _Evaluator:
             final = self.store.final_dir(n.node_type, r.hash)
             r.state, r.record, r.bake_dir, r.info = "baked", rec, final, rec.get("info", {})
             outs = rec.get("outputs", {})
-            r.outputs = {sid: (dict(outs[sid], hash=output_hash(r.hash, sid), ready=True, bake_dir=str(final))
-                               if sid in outs else not_ready[sid]) for sid in not_ready}
+            r.outputs = _with_domains({sid: (dict(outs[sid], hash=out_hashes[sid], ready=True, bake_dir=str(final))
+                                             if sid in outs else not_ready[sid]) for sid in not_ready})
             return
         r.outputs = not_ready
+        if ready:
+            # Not baked yet: what the bake will do, computed live (Pick Frames: "1258 of 8510 frames").
+            r.info = n.preview(inputs, values) or {}
         if job:
             r.state, r.job = job.state, job
             return
@@ -243,6 +270,30 @@ class _Evaluator:
             r.state = "missing"
         if not ready and r.state != "failed":
             r.error = "upstream not baked yet (Bake bakes it first)"
+
+
+def hashable(values: dict) -> dict:
+    """Parameter values for hashing and job files: an Array counts by its hash, like any data input."""
+    return {k: ({"array": v.get("hash")} if isinstance(v, dict) else v) for k, v in values.items()}
+
+
+def _with_domains(outputs: dict) -> dict:
+    """An Array output may name its domain as another output of the same node (`domain_of`): the domain is
+    that output's hash, so it is known before the node has run."""
+    for h in outputs.values():
+        sid = h.get("domain_of")
+        if sid in outputs:
+            h["domain"] = outputs[sid]["hash"]
+    return outputs
+
+
+def _jsonable(v, folder: Path):
+    """Input handles for job.json: arrays computed in Blender are written into the job's own folder."""
+    if isinstance(v, list):
+        return [_jsonable(x, folder) for x in v]
+    if arrays.is_array(v):
+        return arrays.to_files(v, folder)
+    return v
 
 
 # ---- baking --------------------------------------------------------------------------------------
@@ -309,6 +360,7 @@ def _prepare(tree_name: str, node_name: str) -> dict:
     if r.state == "baked":
         return {"skip": True}
     flat = [h for v in r.inputs.values() for h in (v if isinstance(v, list) else [v] if v else [])]
+    flat += [v for v in r.values.values() if isinstance(v, dict)]
     if not all(h.get("ready") for h in flat):
         raise RuntimeError("inputs are not ready")
     python = P.tool("python")
@@ -318,7 +370,10 @@ def _prepare(tree_name: str, node_name: str) -> dict:
     out_dir = store.partial_dir(n.node_type, r.hash)
     spec = dict(
         protocol=WORKER_PROTOCOL, node_type=n.node_type, node_version=n.node_version, hash=r.hash,
-        settings=n.hashed_settings(r.values), perf=n.perf_settings(), inputs=r.inputs, tools=P.tool_paths(),
+        settings=n.hashed_settings(hashable(r.values)), perf=n.perf_settings(), plan=n.job_plan(r.inputs, r.values),
+        inputs={k: _jsonable(v, out_dir / "inputs") for k, v in r.inputs.items()},
+        arrays={k: _jsonable(v, out_dir / "inputs") for k, v in r.values.items() if isinstance(v, dict)},
+        tools=P.tool_paths(),
         out_dir=str(out_dir), scene_dir=str(store.scene_dir), gpu=n.gpu, node=node_name, tree=tree_name,
     )
     return dict(node_type=n.node_type, hash=r.hash, spec=spec, out_dir=out_dir,

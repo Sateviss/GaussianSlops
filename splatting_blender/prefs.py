@@ -82,7 +82,7 @@ class SPLATTING_OT_check_setup(bpy.types.Operator):
     """Run the worker's environment check: Python packages, CUDA, COLMAP, ffmpeg"""
 
     bl_idname = "splatting.check_setup"
-    bl_label = "Check setup"
+    bl_label = "Check Setup"
 
     def execute(self, context):
         if CHECK["running"]:
@@ -117,15 +117,15 @@ class SplattingPreferences(bpy.types.AddonPreferences):
     ffmpeg: bpy.props.StringProperty(name="ffmpeg", subtype="FILE_PATH", description="Empty: PATH")
     ffprobe: bpy.props.StringProperty(name="ffprobe", subtype="FILE_PATH", description="Empty: PATH")
     data_root: bpy.props.StringProperty(
-        name="Data root", subtype="DIR_PATH",
+        name="Data Root", subtype="DIR_PATH",
         description="Scene folder for .blend files that are not saved yet (saved files bake next to the .blend)")
-    vocab_tree: bpy.props.StringProperty(name="Vocab tree", default=DEFAULT_VOCAB_TREE,
+    vocab_tree: bpy.props.StringProperty(name="Vocab Tree", default=DEFAULT_VOCAB_TREE,
                                          description="COLMAP vocabulary tree: a file or COLMAP's url;name;sha256 URI")
-    max_cpu_jobs: bpy.props.IntProperty(name="CPU jobs at once", default=2, min=1, max=16,
+    max_cpu_jobs: bpy.props.IntProperty(name="CPU Jobs at Once", default=2, min=1, max=16,
                                         description="CPU-only bakes running alongside the one GPU bake")
-    gpu_index: bpy.props.IntProperty(name="GPU index", default=0, min=0, max=15)
+    gpu_index: bpy.props.IntProperty(name="GPU Index", default=0, min=0, max=15)
     threads: bpy.props.IntProperty(name="Threads", default=0, min=0, max=256, description="0 = automatic")
-    decoder_threads: bpy.props.IntProperty(name="Decoder threads", default=0, min=0, max=64,
+    decoder_threads: bpy.props.IntProperty(name="Decoder Threads", default=0, min=0, max=64,
                                            description="Video decoding threads, 0 = automatic")
 
     def draw(self, context):

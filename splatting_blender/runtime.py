@@ -63,6 +63,15 @@ def run_until_idle(timeout: float = 3600.0, poll: float = 0.25) -> None:
 @bpy.app.handlers.persistent
 def on_load_post(*_args):
     engine.clear_caches()
+    sync_sockets()
+
+
+def sync_sockets():
+    """Bring saved nodes' socket names and tooltips up to date with the add-on."""
+    for tree in engine.splatting_trees():
+        for n in tree.nodes:
+            if engine.is_ours(n):
+                n.sync_sockets()
 
 
 @bpy.app.handlers.persistent

@@ -1,8 +1,8 @@
 """Viewer node: shows whatever is plugged in (BLENDER_PLAN.md §7 Utility).
 
-M1 covers the raster-like handles, shown in the Image Editor with a frame slider:
-Frames → the JPEGs; Frame scores → the sharpness plots; Frame list / Media → frames grabbed with ffmpeg.
-Cameras / Points / Splats come with their milestones.
+Raster-like handles go to the Image Editor with an item slider: Frames → the images; Video Frames and Media →
+frames grabbed with ffmpeg; Arrays → the worker's plots when it made some. Arrays and numbers are
+also summarised on the node. Cameras / Points / Splats come with their milestones.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import bpy
 
 from .. import engine
 from .. import prefs as P
+from ..core import arrays
 from .base import SplattingNode
 
 IMAGE_NAME = "Splatting Viewer"
@@ -35,11 +36,12 @@ def items(h: dict | None) -> list[tuple[str, str, object]]:
         for c in h.get("captures", []):
             d = _root(h, c) / c["dir"]
             out += [(f"{c['id']}/{n}", "file", d / n) for n in c.get("names", [])]
-    elif t == "frame_scores":
-        out = [(c["id"], "file", _root(h, c) / c["plot"]) for c in h.get("captures", []) if c.get("plot")]
-    elif t == "frame_list":
+    elif t == "array":
+        out = [(g["id"], "file", _root(h, g) / g["plot"]) for g in h.get("groups", []) if g.get("plot")]
+    elif t == "video_frames":
         for c in h.get("captures", []):
-            out += [(f"{c['id']} #{i} · {s:.2f} s", "video", (c["path"], s)) for i, s in zip(c["indices"], c["times"])]
+            dur = float(c.get("probe", {}).get("duration") or 0)
+            out += [(f"{c['id']} · {s:.0f} s", "video", (c["path"], float(s))) for s in range(int(dur) + 1)]
     elif t == "media":
         for c in h.get("captures", []):
             if c["kind"] == "photos":
@@ -108,11 +110,13 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
     node_type = "viewer"
     kind = "LAZY"
     inputs_def = (("data", "Data", "any", False),)
+    input_tips = {"data": "Anything: images go to the Image Editor, Arrays and numbers are summarised here"}
 
     index: bpy.props.IntProperty(name="Item", default=0, min=0, update=_on_index,
-                                 description="Which frame/plot to show")
-    follow_timeline: bpy.props.BoolProperty(name="Follow timeline", default=False,
-                                            description="Item = current frame − scene start frame")
+                                 description="Which frame or plot to show in the Image Editor")
+    follow_timeline: bpy.props.BoolProperty(name="Follow Timeline", default=False,
+                                            description="Step through the items with the timeline: "
+                                                        "item = current frame − scene start frame")
 
     def hashed_settings(self, values):
         return {}
@@ -134,6 +138,15 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         if not h.get("ready"):
             layout.label(text="input not baked yet", icon="TIME")
             return
+        if arrays.is_array(h):
+            col = layout.column(align=True)
+            try:
+                for line in arrays.summary(h)[:12]:
+                    col.label(text=line)
+            except arrays.ArrayError as e:
+                col.label(text=str(e), icon="ERROR")
+            if not its:
+                return
         row = layout.row(align=True)
         row.prop(self, "index", slider=False)
         row.label(text=f"/ {max(len(its) - 1, 0)}")

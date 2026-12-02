@@ -4,15 +4,20 @@ Compare, Boolean Math, Switch, Float to Integer.
 They compute in Blender on every change (no bake). Their outputs are value handles that any parameter
 socket accepts; a parameter's resolved value is part of its node's hash, so driving a setting through these
 nodes bakes exactly like typing the same number.
+
+The math nodes also work per element on Arrays (diamond sockets, like Geometry Nodes fields): with an Array
+linked to any input the output is an Array on the same data, numbers broadcast over it, and two Arrays must
+belong to the same data (core/arrays.py).
 """
 
 from __future__ import annotations
 
-import math
-
 import bpy
+import numpy as np
 
 from .. import engine
+from ..core import arrays
+from ..core.frames import rolling
 from ..engine import NodeError
 from .base import SplattingNode, on_change
 
@@ -31,11 +36,33 @@ class UtilityNode(SplattingNode):
         if out and "value" in out:
             v = out["value"]
             layout.label(text=f"= {v:.6g}" if isinstance(v, float) else f"= {v}")
+        elif out and arrays.is_array(out) and out.get("ready"):
+            n = sum(g["n"] for g in out["groups"])
+            layout.label(text=f"= Array, {n} values in {len(out['groups'])} group{'s' if len(out['groups']) != 1 else ''}")
 
     def compute(self, inputs, values):
-        return {"value": dict(type=self.out_kind, value=self.evaluate(values))}, {}
+        ids = [p[0] for p in self.params_def if p[0] in values]
+        args = [values[i] for i in ids]
+        try:
+            res, tpl = arrays.elementwise(lambda *a: self.evaluate(dict(zip(ids, a))), args)
+        except arrays.ArrayError as e:
+            raise NodeError(str(e)) from e
+        except (ZeroDivisionError, ValueError, OverflowError) as e:
+            raise NodeError(f"{self.bl_label}: {e}") from e
+        if tpl is None:
+            v = np.asarray(res).item()
+            if isinstance(v, float) and not np.isfinite(v):
+                raise NodeError("the result is not a finite number")
+            cast = {"float": float, "int": int, "bool": bool}[self.out_kind]
+            return {"value": dict(type=self.out_kind, value=cast(v))}, {}
+        dt = {"float": np.float64, "int": np.int64, "bool": np.bool_}[self.out_kind]
+        bad = sum(int((~np.isfinite(a)).sum()) for a in res if a.dtype.kind == "f")
+        if bad:
+            raise NodeError(f"{bad} results are not finite numbers (division by zero, log of ≤ 0, …)")
+        return {"value": arrays.make(tpl["domain"], tpl["groups"], [np.asarray(a).astype(dt) for a in res])}, {}
 
     def evaluate(self, values):
+        """Plain numbers or numpy arrays (element-wise); numpy functions only."""
         raise NotImplementedError
 
     def set_enabled(self, visible: set):
@@ -45,8 +72,13 @@ class UtilityNode(SplattingNode):
                 s.enabled = want
 
 
-def _out(kind, label="Value"):
-    return (("value", label, kind),)
+def _out(kind, label="Value", array=False):
+    return (("value", label, kind, array),)
+
+
+def _arr(default, description, **kw):
+    """Options of a math input that also takes Arrays."""
+    return dict(default=default, description=description, array=True, **kw)
 
 
 class SplattingValueNode(UtilityNode, bpy.types.Node):
@@ -56,7 +88,8 @@ class SplattingValueNode(UtilityNode, bpy.types.Node):
     node_type = "value"
     hashed_props = ("value",)
     outputs_def = _out("float")
-    value: bpy.props.FloatProperty(name="Value", default=0.5, update=on_change)
+    output_tips = {"value": "This number, for any number input"}
+    value: bpy.props.FloatProperty(name="Value", default=0.5, update=on_change, description="The number")
 
     def draw_settings(self, context, layout):
         layout.prop(self, "value", text="")
@@ -73,7 +106,8 @@ class SplattingIntegerNode(UtilityNode, bpy.types.Node):
     out_kind = "int"
     hashed_props = ("value",)
     outputs_def = _out("int", "Integer")
-    value: bpy.props.IntProperty(name="Integer", default=1, update=on_change)
+    output_tips = {"value": "This whole number, for any number input"}
+    value: bpy.props.IntProperty(name="Integer", default=1, update=on_change, description="The whole number")
 
     def draw_settings(self, context, layout):
         layout.prop(self, "value", text="")
@@ -90,7 +124,8 @@ class SplattingBooleanNode(UtilityNode, bpy.types.Node):
     out_kind = "bool"
     hashed_props = ("value",)
     outputs_def = _out("bool", "Boolean")
-    value: bpy.props.BoolProperty(name="Boolean", default=False, update=on_change)
+    output_tips = {"value": "True or false, for any switch input"}
+    value: bpy.props.BoolProperty(name="Boolean", default=False, update=on_change, description="True or false")
 
     def draw_settings(self, context, layout):
         layout.prop(self, "value", text="Boolean")
@@ -99,27 +134,28 @@ class SplattingBooleanNode(UtilityNode, bpy.types.Node):
         return bool(self.value)
 
 
-# (identifier, label, description, number of inputs, function)
+# (identifier, label, description, number of inputs, function). numpy functions, so the same code runs on
+# numbers and per element on arrays.
 MATH_OPS = [
     ("ADD", "Add", "A + B", 2, lambda a, b, c: a + b),
     ("SUBTRACT", "Subtract", "A − B", 2, lambda a, b, c: a - b),
     ("MULTIPLY", "Multiply", "A × B", 2, lambda a, b, c: a * b),
-    ("DIVIDE", "Divide", "A ÷ B", 2, lambda a, b, c: a / b),
+    ("DIVIDE", "Divide", "A ÷ B", 2, lambda a, b, c: np.divide(a, b)),
     ("MULTIPLY_ADD", "Multiply Add", "A × B + C", 3, lambda a, b, c: a * b + c),
-    ("POWER", "Power", "A to the power B", 2, lambda a, b, c: a ** b),
-    ("LOGARITHM", "Logarithm", "Logarithm of A to base B", 2, lambda a, b, c: math.log(a, b)),
-    ("SQRT", "Square Root", "√A", 1, lambda a, b, c: math.sqrt(a)),
-    ("ABSOLUTE", "Absolute", "|A|", 1, lambda a, b, c: abs(a)),
-    ("MINIMUM", "Minimum", "The smaller of A and B", 2, lambda a, b, c: min(a, b)),
-    ("MAXIMUM", "Maximum", "The larger of A and B", 2, lambda a, b, c: max(a, b)),
-    ("SIGN", "Sign", "−1, 0 or 1", 1, lambda a, b, c: float((a > 0) - (a < 0))),
-    ("ROUND", "Round", "A rounded to the nearest integer", 1, lambda a, b, c: float(math.floor(a + 0.5))),
-    ("FLOOR", "Floor", "The largest integer ≤ A", 1, lambda a, b, c: float(math.floor(a))),
-    ("CEIL", "Ceil", "The smallest integer ≥ A", 1, lambda a, b, c: float(math.ceil(a))),
-    ("TRUNCATE", "Truncate", "A without its fraction", 1, lambda a, b, c: float(math.trunc(a))),
-    ("FRACTION", "Fraction", "A − floor(A)", 1, lambda a, b, c: a - math.floor(a)),
-    ("MODULO", "Modulo", "Remainder of A ÷ B (floored)", 2, lambda a, b, c: a - b * math.floor(a / b)),
-    ("SNAP", "Snap", "A rounded down to a multiple of B", 2, lambda a, b, c: math.floor(a / b) * b),
+    ("POWER", "Power", "A to the power B", 2, lambda a, b, c: np.power(np.asarray(a, float), b)),
+    ("LOGARITHM", "Logarithm", "Logarithm of A to base B", 2, lambda a, b, c: np.log(a) / np.log(b)),
+    ("SQRT", "Square Root", "√A", 1, lambda a, b, c: np.sqrt(a)),
+    ("ABSOLUTE", "Absolute", "|A|", 1, lambda a, b, c: np.abs(a)),
+    ("MINIMUM", "Minimum", "The smaller of A and B", 2, lambda a, b, c: np.minimum(a, b)),
+    ("MAXIMUM", "Maximum", "The larger of A and B", 2, lambda a, b, c: np.maximum(a, b)),
+    ("SIGN", "Sign", "−1, 0 or 1", 1, lambda a, b, c: np.sign(a)),
+    ("ROUND", "Round", "A rounded to the nearest integer", 1, lambda a, b, c: np.floor(np.add(a, 0.5))),
+    ("FLOOR", "Floor", "The largest integer ≤ A", 1, lambda a, b, c: np.floor(a)),
+    ("CEIL", "Ceil", "The smallest integer ≥ A", 1, lambda a, b, c: np.ceil(a)),
+    ("TRUNCATE", "Truncate", "A without its fraction", 1, lambda a, b, c: np.trunc(a)),
+    ("FRACTION", "Fraction", "A − floor(A)", 1, lambda a, b, c: a - np.floor(a)),
+    ("MODULO", "Modulo", "Remainder of A ÷ B (floored)", 2, lambda a, b, c: a - b * np.floor(np.divide(a, b))),
+    ("SNAP", "Snap", "A rounded down to a multiple of B", 2, lambda a, b, c: np.floor(np.divide(a, b)) * b),
 ]
 _MATH = {o[0]: o for o in MATH_OPS}
 
@@ -130,16 +166,19 @@ def _update_math(self, context):
 
 
 class SplattingMathNode(UtilityNode, bpy.types.Node):
-    """Math on numbers"""
+    """Math on numbers, or per element on Arrays"""
 
     bl_idname, bl_label = "SplattingMathNode", "Math"
     node_type = "math"
     hashed_props = ("operation", "use_clamp")
-    params_def = (("a", "A", "float", dict(default=0.5)), ("b", "B", "float", dict(default=0.5)),
-                  ("c", "C", "float", dict(default=0.0)))
-    outputs_def = _out("float")
+    params_def = (("a", "A", "float", _arr(0.5, "First operand (a number or an Array)")),
+                  ("b", "B", "float", _arr(0.5, "Second operand (a number or an Array)")),
+                  ("c", "C", "float", _arr(0.0, "Third operand (Multiply Add)")))
+    outputs_def = _out("float", array=True)
+    output_tips = {"value": "The result: an Array when any input is one"}
     operation: bpy.props.EnumProperty(name="Operation", default="ADD", update=_update_math,
-                                      items=[(o[0], o[1], o[2]) for o in MATH_OPS])
+                                      items=[(o[0], o[1], o[2]) for o in MATH_OPS],
+                                      description="What to compute")
     use_clamp: bpy.props.BoolProperty(name="Clamp", default=False, update=on_change,
                                       description="Clamp the result to 0..1")
 
@@ -148,7 +187,7 @@ class SplattingMathNode(UtilityNode, bpy.types.Node):
         self.update_sockets()
 
     def update_sockets(self):
-        self.set_enabled({"a", "b", "c"}.intersection(["a", "b", "c"][: _MATH[self.operation][3]]))
+        self.set_enabled(set(["a", "b", "c"][: _MATH[self.operation][3]]))
 
     def draw_label(self):
         return _MATH[self.operation][1]
@@ -157,60 +196,53 @@ class SplattingMathNode(UtilityNode, bpy.types.Node):
         layout.prop(self, "operation", text="")
         layout.prop(self, "use_clamp")
 
-    def hashed_settings(self, values):
-        n = _MATH[self.operation][3]
-        used = {k: v for k, v in values.items() if k in ["a", "b", "c"][:n]}
-        return {"operation": self.operation, "use_clamp": self.use_clamp, **used}
-
-    def evaluate(self, values):
-        try:
-            v = float(_MATH[self.operation][4](values["a"], values["b"], values["c"]))
-        except (ZeroDivisionError, ValueError, OverflowError) as e:
-            raise NodeError(f"{_MATH[self.operation][1]}: {e}") from e
-        if not math.isfinite(v):
-            raise NodeError(f"{_MATH[self.operation][1]}: result is not finite")
-        return min(max(v, 0.0), 1.0) if self.use_clamp else v
+    def evaluate(self, v):
+        r = _MATH[self.operation][4](v.get("a", 0.0), v.get("b", 0.0), v.get("c", 0.0))
+        return np.clip(r, 0.0, 1.0) if self.use_clamp else r
 
 
 class SplattingClampNode(UtilityNode, bpy.types.Node):
-    """Keep a number between Min and Max"""
+    """Keep a number (or every element of an Array) between Min and Max"""
 
     bl_idname, bl_label = "SplattingClampNode", "Clamp"
     node_type = "clamp"
     hashed_props = ("clamp_type",)
-    params_def = (("value", "Value", "float", dict(default=1.0)), ("min", "Min", "float", dict(default=0.0)),
-                  ("max", "Max", "float", dict(default=1.0)))
-    outputs_def = _out("float", "Result")
+    params_def = (("value", "Value", "float", _arr(1.0, "The number or Array to clamp")),
+                  ("min", "Min", "float", _arr(0.0, "Lower limit")),
+                  ("max", "Max", "float", _arr(1.0, "Upper limit")))
+    outputs_def = _out("float", "Result", array=True)
+    output_tips = {"value": "Value limited to Min..Max"}
     clamp_type: bpy.props.EnumProperty(
-        name="Clamp Type", default="MINMAX", update=on_change,
+        name="Clamp Type", default="MINMAX", update=on_change, description="How Min > Max is handled",
         items=[("MINMAX", "Min Max", "Clamp between Min and Max"),
                ("RANGE", "Range", "Clamp between Min and Max, swapped when Min > Max")])
 
     def draw_settings(self, context, layout):
         layout.prop(self, "clamp_type", text="")
 
-    def evaluate(self, values):
-        lo, hi = values["min"], values["max"]
-        if self.clamp_type == "RANGE" and lo > hi:
-            lo, hi = hi, lo
-        return min(max(values["value"], lo), hi)
+    def evaluate(self, v):
+        lo, hi = v["min"], v["max"]
+        if self.clamp_type == "RANGE":
+            lo, hi = np.minimum(lo, hi), np.maximum(lo, hi)
+        return np.minimum(np.maximum(v["value"], lo), hi)
 
 
 class SplattingMapRangeNode(UtilityNode, bpy.types.Node):
-    """Remap a number from one range to another"""
+    """Remap a number (or every element of an Array) from one range to another"""
 
     bl_idname, bl_label = "SplattingMapRangeNode", "Map Range"
     node_type = "map_range"
     hashed_props = ("interpolation", "use_clamp")
-    params_def = (("value", "Value", "float", dict(default=1.0)),
-                  ("from_min", "From Min", "float", dict(default=0.0)),
-                  ("from_max", "From Max", "float", dict(default=1.0)),
-                  ("to_min", "To Min", "float", dict(default=0.0)),
-                  ("to_max", "To Max", "float", dict(default=1.0)),
-                  ("steps", "Steps", "float", dict(default=4.0, min=0.0)))
-    outputs_def = _out("float", "Result")
+    params_def = (("value", "Value", "float", _arr(1.0, "The number or Array to remap")),
+                  ("from_min", "From Min", "float", _arr(0.0, "Value that maps to To Min")),
+                  ("from_max", "From Max", "float", _arr(1.0, "Value that maps to To Max")),
+                  ("to_min", "To Min", "float", _arr(0.0, "Result for From Min")),
+                  ("to_max", "To Max", "float", _arr(1.0, "Result for From Max")),
+                  ("steps", "Steps", "float", _arr(4.0, "Number of steps (Stepped Linear)", min=0.0)))
+    outputs_def = _out("float", "Result", array=True)
+    output_tips = {"value": "Value moved from the From range to the To range"}
     interpolation: bpy.props.EnumProperty(
-        name="Interpolation", default="LINEAR", update=_update_math,
+        name="Interpolation", default="LINEAR", update=_update_math, description="Shape of the mapping",
         items=[("LINEAR", "Linear", "Linear interpolation"),
                ("STEPPED", "Stepped Linear", "Linear interpolation in Steps steps"),
                ("SMOOTHSTEP", "Smooth Step", "Smooth Hermite interpolation")])
@@ -232,16 +264,18 @@ class SplattingMapRangeNode(UtilityNode, bpy.types.Node):
         layout.prop(self, "use_clamp")
 
     def evaluate(self, v):
-        span = v["from_max"] - v["from_min"]
-        f = (v["value"] - v["from_min"]) / span if span else 0.0
+        span = np.subtract(v["from_max"], v["from_min"])
+        safe = np.where(span == 0, 1.0, span)
+        f = np.where(span == 0, 0.0, (v["value"] - v["from_min"]) / safe)
         if self.interpolation == "STEPPED":
-            f = math.floor(f * v["steps"]) / v["steps"] if v["steps"] > 0 else 0.0
+            steps = v.get("steps", 4.0)
+            f = np.where(np.greater(steps, 0), np.floor(f * steps) / np.where(np.greater(steps, 0), steps, 1.0), 0.0)
         elif self.interpolation == "SMOOTHSTEP":
-            f = min(max(f, 0.0), 1.0)
+            f = np.clip(f, 0.0, 1.0)
             f = f * f * (3.0 - 2.0 * f)
         if self.use_clamp:
-            f = min(max(f, 0.0), 1.0)
-        return v["to_min"] + f * (v["to_max"] - v["to_min"])
+            f = np.clip(f, 0.0, 1.0)
+        return v["to_min"] + f * (np.subtract(v["to_max"], v["to_min"]))
 
 
 COMPARE_OPS = [("LESS_THAN", "Less Than", "A < B"), ("LESS_EQUAL", "Less Than or Equal", "A ≤ B"),
@@ -250,17 +284,20 @@ COMPARE_OPS = [("LESS_THAN", "Less Than", "A < B"), ("LESS_EQUAL", "Less Than or
 
 
 class SplattingCompareNode(UtilityNode, bpy.types.Node):
-    """Compare two numbers"""
+    """Compare two numbers, or Arrays per element"""
 
     bl_idname, bl_label = "SplattingCompareNode", "Compare"
     node_type = "compare"
     out_kind = "bool"
     hashed_props = ("operation",)
-    params_def = (("a", "A", "float", dict(default=0.0)), ("b", "B", "float", dict(default=0.0)),
-                  ("epsilon", "Epsilon", "float", dict(default=0.001, min=0.0)))
-    outputs_def = _out("bool", "Result")
+    params_def = (("a", "A", "float", _arr(0.0, "First number or Array")),
+                  ("b", "B", "float", _arr(0.0, "Second number or Array")),
+                  ("epsilon", "Epsilon", "float", _arr(0.001, "How far apart A and B may be and still count as "
+                                                                "equal", min=0.0)))
+    outputs_def = _out("bool", "Result", array=True)
+    output_tips = {"value": "True where the comparison holds (an Array of true/false when an input is one)"}
     operation: bpy.props.EnumProperty(name="Operation", default="GREATER_THAN", update=_update_math,
-                                      items=COMPARE_OPS)
+                                      items=COMPARE_OPS, description="The comparison")
 
     def init(self, context):
         super().init(context)
@@ -276,9 +313,12 @@ class SplattingCompareNode(UtilityNode, bpy.types.Node):
         layout.prop(self, "operation", text="")
 
     def evaluate(self, v):
-        a, b, eps = v["a"], v["b"], v["epsilon"]
-        return {"LESS_THAN": a < b, "LESS_EQUAL": a <= b, "GREATER_THAN": a > b, "GREATER_EQUAL": a >= b,
-                "EQUAL": abs(a - b) <= eps, "NOT_EQUAL": abs(a - b) > eps}[self.operation]
+        a, b, op = v["a"], v["b"], self.operation
+        if op in ("EQUAL", "NOT_EQUAL"):
+            close = np.abs(np.subtract(a, b)) <= v.get("epsilon", 0.001)
+            return close if op == "EQUAL" else ~close
+        return {"LESS_THAN": np.less, "LESS_EQUAL": np.less_equal, "GREATER_THAN": np.greater,
+                "GREATER_EQUAL": np.greater_equal}[op](a, b)
 
 
 BOOL_OPS = [("AND", "And", "A and B"), ("OR", "Or", "A or B"), ("NOT", "Not", "Not A"),
@@ -287,15 +327,18 @@ BOOL_OPS = [("AND", "And", "A and B"), ("OR", "Or", "A or B"), ("NOT", "Not", "N
 
 
 class SplattingBooleanMathNode(UtilityNode, bpy.types.Node):
-    """Logic on booleans"""
+    """Logic on booleans, or boolean Arrays per element"""
 
     bl_idname, bl_label = "SplattingBooleanMathNode", "Boolean Math"
     node_type = "boolean_math"
     out_kind = "bool"
     hashed_props = ("operation",)
-    params_def = (("a", "A", "bool", dict(default=False)), ("b", "B", "bool", dict(default=False)))
-    outputs_def = _out("bool", "Boolean")
-    operation: bpy.props.EnumProperty(name="Operation", default="AND", update=_update_math, items=BOOL_OPS)
+    params_def = (("a", "A", "bool", _arr(False, "First true/false (or boolean Array)")),
+                  ("b", "B", "bool", _arr(False, "Second true/false (or boolean Array)")))
+    outputs_def = _out("bool", "Boolean", array=True)
+    output_tips = {"value": "The logic result"}
+    operation: bpy.props.EnumProperty(name="Operation", default="AND", update=_update_math, items=BOOL_OPS,
+                                      description="The logic operation")
 
     def init(self, context):
         super().init(context)
@@ -311,35 +354,38 @@ class SplattingBooleanMathNode(UtilityNode, bpy.types.Node):
         layout.prop(self, "operation", text="")
 
     def evaluate(self, v):
-        a, b = v["a"], v["b"]
-        return {"AND": a and b, "OR": a or b, "NOT": not a, "NAND": not (a and b), "NOR": not (a or b),
-                "XOR": a != b, "XNOR": a == b}[self.operation]
+        a, b = np.asarray(v["a"], bool), np.asarray(v.get("b", False), bool)
+        return {"AND": a & b, "OR": a | b, "NOT": ~a, "NAND": ~(a & b), "NOR": ~(a | b),
+                "XOR": a ^ b, "XNOR": ~(a ^ b)}[self.operation]
 
 
 class SplattingSwitchNode(UtilityNode, bpy.types.Node):
-    """Pick one of two numbers"""
+    """Pick one of two numbers (per element with Arrays)"""
 
     bl_idname, bl_label = "SplattingSwitchNode", "Switch"
     node_type = "switch"
-    params_def = (("switch", "Switch", "bool", dict(default=False)), ("false", "False", "float", dict(default=0.0)),
-                  ("true", "True", "float", dict(default=1.0)))
-    outputs_def = _out("float", "Output")
+    params_def = (("switch", "Switch", "bool", _arr(False, "Which input to pass on: off = False, on = True")),
+                  ("false", "False", "float", _arr(0.0, "Passed on when Switch is off")),
+                  ("true", "True", "float", _arr(1.0, "Passed on when Switch is on")))
+    outputs_def = _out("float", "Output", array=True)
+    output_tips = {"value": "False or True, depending on Switch"}
 
     def evaluate(self, v):
-        return v["true"] if v["switch"] else v["false"]
+        return np.where(v["switch"], v["true"], v["false"])
 
 
 class SplattingFloatToIntNode(UtilityNode, bpy.types.Node):
-    """Convert a number to a whole number"""
+    """Convert a number (or an Array) to whole numbers"""
 
     bl_idname, bl_label = "SplattingFloatToIntNode", "Float to Integer"
     node_type = "float_to_int"
     out_kind = "int"
     hashed_props = ("rounding_mode",)
-    params_def = (("float", "Float", "float", dict(default=0.0)),)
-    outputs_def = _out("int", "Integer")
+    params_def = (("float", "Float", "float", _arr(0.0, "The number or Array to convert")),)
+    outputs_def = _out("int", "Integer", array=True)
+    output_tips = {"value": "Float as a whole number"}
     rounding_mode: bpy.props.EnumProperty(
-        name="Rounding Mode", default="ROUND", update=on_change,
+        name="Rounding Mode", default="ROUND", update=on_change, description="How the fraction is dropped",
         items=[("ROUND", "Round", "Nearest integer"), ("FLOOR", "Floor", "Round down"),
                ("CEILING", "Ceiling", "Round up"), ("TRUNCATE", "Truncate", "Round toward zero")])
 
@@ -348,10 +394,47 @@ class SplattingFloatToIntNode(UtilityNode, bpy.types.Node):
 
     def evaluate(self, v):
         x = v["float"]
-        return int({"ROUND": math.floor(x + 0.5), "FLOOR": math.floor(x), "CEILING": math.ceil(x),
-                    "TRUNCATE": math.trunc(x)}[self.rounding_mode])
+        return {"ROUND": np.floor(np.add(x, 0.5)), "FLOOR": np.floor(x), "CEILING": np.ceil(x),
+                "TRUNCATE": np.trunc(x)}[self.rounding_mode]
+
+
+class SplattingRollingNode(UtilityNode, bpy.types.Node):
+    """Median, mean, minimum or maximum of each Array value and its neighbours (in element order, per group:
+    per video for frame Arrays). E.g. the local median sharpness a blur test compares against"""
+
+    bl_idname, bl_label = "SplattingRollingNode", "Rolling Statistic"
+    node_type = "rolling"
+    hashed_props = ("operation",)
+    inputs_def = (("array", "Array", "array", False),)
+    input_tips = {"array": "The values, e.g. Frame Scores' Sharpness"}
+    required_inputs = ("array",)
+    params_def = (("window", "Window", "int",
+                   dict(default=31, min=1, soft_max=121,
+                        description="How many neighbouring elements (made odd, centred; the ends repeat the edge "
+                                    "value). 31 video frames ≈ 1 s at 30 fps")),)
+    outputs_def = (("value", "Array", "array"),)
+    output_tips = {"value": "One value per element, on the same data as the input"}
+    operation: bpy.props.EnumProperty(
+        name="Operation", default="MEDIAN", update=on_change, description="The statistic over the window",
+        items=[("MEDIAN", "Median", "Middle value: ignores single outliers"), ("MEAN", "Mean", "Average"),
+               ("MIN", "Minimum", "Smallest value"), ("MAX", "Maximum", "Largest value")])
+
+    def draw_label(self):
+        return "Rolling " + {"MEDIAN": "Median", "MEAN": "Mean", "MIN": "Minimum", "MAX": "Maximum"}[self.operation]
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "operation", text="")
+
+    def compute(self, inputs, values):
+        h = inputs["array"]
+        try:
+            vals = arrays.load(h)
+        except arrays.ArrayError as e:
+            raise NodeError(str(e)) from e
+        out = [rolling(v, values["window"], self.operation) for v in vals]
+        return {"value": arrays.make(h["domain"], h["groups"], out)}, {}
 
 
 CLASSES = [SplattingValueNode, SplattingIntegerNode, SplattingBooleanNode, SplattingMathNode, SplattingClampNode,
            SplattingMapRangeNode, SplattingCompareNode, SplattingBooleanMathNode, SplattingSwitchNode,
-           SplattingFloatToIntNode]
+           SplattingFloatToIntNode, SplattingRollingNode]

@@ -9,7 +9,8 @@ import bpy
 
 from .. import engine
 from .. import prefs as P
-from ..sockets import idname, value_socket
+from ..core.hashing import output_hash
+from ..sockets import idname, shape_for, value_socket
 
 STATE_ICON = dict(none="DOT", error="ERROR", waiting="TIME", ready="CHECKMARK", missing="RADIOBUT_OFF",
                   stale="FILE_REFRESH", queued="SORTTIME", running="PLAY", baked="CHECKMARK", failed="CANCEL",
@@ -89,8 +90,11 @@ class SplattingNode:
     perf_props: tuple = ()  # (property, preference key or None)
     required_inputs: tuple = ()
     inputs_def: tuple = ()  # (identifier, label, link type, multi)
-    params_def: tuple = ()  # (identifier, label, "float"/"int"/"bool", property options incl. default)
-    outputs_def: tuple = ()  # (identifier, label, link type)
+    params_def: tuple = ()  # (identifier, label, "float"/"int"/"bool", property options incl. default;
+    #                          array=True: also takes an Array, per element)
+    outputs_def: tuple = ()  # (identifier, label, link type[, True = a value output that may carry an Array])
+    input_tips: dict = {}  # data input identifier → tooltip (parameters use their `description` option)
+    output_tips: dict = {}  # output identifier → tooltip
 
     @classmethod
     def param_ids(cls) -> set:
@@ -106,11 +110,45 @@ class SplattingNode:
     def init(self, context):
         for ident, label, link_type, multi in self.inputs_def:
             self.inputs.new(idname(link_type), label, identifier=ident, use_multi_input=multi)
-        for ident, label, kind, opts in self.params_def:
-            self.inputs.new(value_socket(kind, **opts), label, identifier=ident)
-        for ident, label, link_type in self.outputs_def:
-            self.outputs.new(idname(link_type), label, identifier=ident)
+        for ident, idn in self.param_idnames():
+            self.inputs.new(idn, dict((p[0], p[1]) for p in self.params_def)[ident], identifier=ident)
+        for ident, label, link_type, *array in self.outputs_def:
+            self.outputs.new(self.output_idname(link_type, array), label, identifier=ident)
+        for s in [*self.inputs, *self.outputs]:
+            s.display_shape = shape_for(s.bl_idname)
+        self.sync_sockets()
         engine.touch()
+
+    @classmethod
+    def param_idnames(cls) -> list[tuple[str, str]]:
+        """(identifier, socket idname) of every parameter: one socket class per node type + parameter."""
+        return [(ident, value_socket(kind, owner=f"{cls.node_type}_{ident}", **opts))
+                for ident, _label, kind, opts in cls.params_def]
+
+    @staticmethod
+    def output_idname(link_type, array) -> str:
+        return value_socket(link_type, array=True) if array and array[0] else idname(link_type)
+
+    def outdated(self) -> bool:
+        """True when the node's sockets aren't the ones its class defines (saved by an older add-on version)."""
+        want_in = [(i[0], idname(i[2])) for i in self.inputs_def] + self.param_idnames()
+        want_out = [(o[0], self.output_idname(o[2], o[3:])) for o in self.outputs_def]
+        return ([(s.identifier, s.bl_idname) for s in self.inputs] != want_in
+                or [(s.identifier, s.bl_idname) for s in self.outputs] != want_out)
+
+    def sync_sockets(self):
+        """Socket names and tooltips from the class definition (also run on file load, so saved trees pick
+        up renamed labels and new tooltips)."""
+        want_in = {i[0]: (i[1], self.input_tips.get(i[0], "")) for i in self.inputs_def}
+        want_in.update({p[0]: (p[1], p[3].get("description", "")) for p in self.params_def})
+        want_out = {o[0]: (o[1], self.output_tips.get(o[0], "")) for o in self.outputs_def}
+        for socks, want in ((self.inputs, want_in), (self.outputs, want_out)):
+            for s in socks:
+                name, tip = want.get(s.identifier, (s.name, s.description))
+                if s.name != name:
+                    s.name = name
+                if s.description != tip:
+                    s.description = tip
 
     def free(self):
         engine.touch()
@@ -135,6 +173,21 @@ class SplattingNode:
 
     def convert_inputs(self, inputs: dict) -> dict:
         return inputs
+
+    def preview(self, inputs: dict, values: dict) -> dict:
+        """BAKED nodes, before baking: info about what the bake will produce, computed in Blender (cheap).
+        Raise NodeError for settings that can't work."""
+        return {}
+
+    def job_plan(self, inputs: dict, values: dict) -> dict:
+        """BAKED nodes: work decided in Blender and handed to the worker as `plan` in job.json (e.g. which
+        frames to write), so the logic exists once. Derived from inputs and hashed settings only."""
+        return {}
+
+    def output_hash(self, node_hash: str, sid: str) -> str:
+        """Hash of one output. Default: the node's hash + the output name. A node whose outputs depend on
+        different parts of its settings overrides this, so changing one part keeps the other outputs' bakes."""
+        return output_hash(node_hash, sid)
 
     def compute(self, inputs: dict, values: dict):
         """LIGHT/LAZY nodes: return ({output id: handle data}, {info key: text}). `values` holds the

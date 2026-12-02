@@ -1,4 +1,4 @@
-"""Frame scores → Pick frames → Write frames (BLENDER_PLAN.md §7, Input & frames)."""
+"""Frame Scores → Pick Frames, and Combine Frames (BLENDER_PLAN.md §7, Input & frames)."""
 
 from __future__ import annotations
 
@@ -7,114 +7,178 @@ from pathlib import Path
 import bpy
 import numpy as np
 
-from ..core.frames import sample_sharpest, sample_uniform
+from ..core import arrays
+from ..core.frames import pick
 from ..engine import NodeError
 from .base import SplattingNode, on_change
 
-_scores_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+_times_cache: dict[str, np.ndarray] = {}
 
 
-def load_scores(path: Path):
+def load_times(h: dict, c: dict) -> np.ndarray:
+    """Timestamps (s) of every decoded frame of one capture of a Video Frames handle."""
+    path = Path(h["bake_dir"]) / c["times_file"]
     key = str(path)
-    if key not in _scores_cache:
+    if key not in _times_cache:
         try:
             with np.load(path) as z:
-                _scores_cache[key] = (z["times"], z["scores"])
-        except OSError as e:
+                _times_cache[key] = z["times"]
+        except (OSError, KeyError) as e:
             raise NodeError(f"can't read {path.name}: {e}") from e
-    return _scores_cache[key]
+    return _times_cache[key]
 
 
 class SplattingFrameScoresNode(SplattingNode, bpy.types.Node):
-    """Decode each video once and score every frame's sharpness (no pixels kept)"""
+    """Decode each video once: every frame's time (Video Frames) and sharpness (an Array on them). No pixels
+    are kept"""
 
     bl_idname = "SplattingFrameScoresNode"
-    bl_label = "Frame scores"
+    bl_label = "Frame Scores"
     bl_icon = "SEQ_HISTOGRAM"
 
     node_type = "frame_scores"
-    inputs_def = (("media", "Media", "media", True),)
-    outputs_def = (("scores", "Frame scores", "frame_scores"),)
-    required_inputs = ("media",)
+    node_version = 2
+    inputs_def = (("videos", "Videos", "media", True),)
+    outputs_def = (("frames", "Video Frames", "video_frames"), ("sharpness", "Sharpness", "array"))
+    input_tips = {"videos": "Videos from one or more Media nodes; each video is decoded once"}
+    output_tips = {
+        "frames": "Every decoded frame of every video: its capture, index and time. No pixels",
+        "sharpness": "Variance of the Laplacian per frame (higher = sharper), one value per Video Frame. "
+                     "Use as Pick Frames' Score, directly or after math",
+    }
+    required_inputs = ("videos",)
     perf_props = (("decoder_threads", "decoder_threads"),)
 
-    decoder_threads: bpy.props.IntProperty(name="Decoder threads", default=0, min=0, max=64)
+    decoder_threads: bpy.props.IntProperty(name="Decoder Threads", default=0, min=0, max=64,
+                                           description="OpenCV decoder threads; 0 = the preferences' default. "
+                                                       "Never changes the result")
+
+    def convert_inputs(self, inputs):
+        if not any(c.get("kind") == "video" for m in inputs["videos"] for c in m.get("captures", [])):
+            raise NodeError("no videos in the connected Media")
+        return inputs
 
 
 class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
-    """Keep the sharpest frame per 1/N s (or evenly spaced frames for 4D shots)"""
+    """Keep one frame per 1/N s, among the selected ones, and write those frames as JPEGs. The count updates
+    live; Bake writes them"""
 
     bl_idname = "SplattingPickFramesNode"
-    bl_label = "Pick frames"
+    bl_label = "Pick Frames"
     bl_icon = "SEQ_STRIP_DUPLICATE"
 
     node_type = "pick_frames"
-    kind = "LIGHT"
-    inputs_def = (("scores", "Frame scores", "frame_scores", False),)
+    node_version = 4
+    inputs_def = (("frames", "Video Frames", "video_frames", False), ("selection", "Selection", "array", False))
+    input_tips = {
+        "frames": "The decoded frames to pick from (Frame Scores' Video Frames)",
+        "selection": "Which Video Frames may be picked (true/false per frame), e.g. Compare: Sharpness ≥ "
+                     "blur ratio × its Rolling Median. Not connected = every frame",
+    }
     params_def = (
-        ("fps", "Frames per second", "float",
+        ("fps", "Frames per Second", "float",
          dict(default=5.0, min=0.1, soft_min=1.0, soft_max=30.0, precision=1,
-              description="Frames to keep per second of video")),
-        ("blur_ratio", "Blur ratio", "float",
-         dict(default=0.6, min=0.0, max=1.0,
-              description="A frame is blurry when its sharpness is below this × the median of its neighbours "
-                          "(Sharpest mode)")),
-        ("window", "Window", "int",
-         dict(default=31, min=5, soft_max=121, description="Neighbourhood (video frames) for the local median, odd")),
-        ("start", "Start", "float", dict(default=0.0, min=0.0, unit="TIME_ABSOLUTE")),
+              description="Frames to keep per second of video. About 5 from 60 fps footage; consecutive "
+                          "picks should overlap over at least 3 s")),
+        ("start", "Start", "float", dict(default=0.0, min=0.0, unit="TIME_ABSOLUTE",
+                                         description="Ignore frames before this time (seconds into each video)")),
         ("end", "End", "float", dict(default=0.0, min=0.0, unit="TIME_ABSOLUTE",
-                                     description="0 = to the end of the video")),
+                                     description="Ignore frames after this time; 0 = to the end of the video")),
+        ("jpeg_quality", "JPEG Quality", "int",
+         dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
     )
-    outputs_def = (("frames", "Frame list", "frame_list"),)
-    required_inputs = ("scores",)
+    outputs_def = (("frames", "Frames", "frames"),)
+    output_tips = {"frames": "The picked frames as JPEGs, one folder per video, in the video's own (distorted) "
+                             "space. Available once baked"}
+    required_inputs = ("frames",)
     hashed_props = ("mode",)
+    perf_props = (("decoder_threads", "decoder_threads"),)
 
     mode: bpy.props.EnumProperty(
-        name="Mode", default="SHARPEST", update=on_change,
-        items=[("SHARPEST", "Sharpest", "Drop blurry frames, keep the sharpest per interval (static scenes)"),
-               ("UNIFORM", "Uniform", "Even time steps, blur ignored (4D shots)")])
+        name="Mode", default="INTERVAL", update=on_change, description="How the frame for each step is chosen",
+        items=[("INTERVAL", "Per Interval", "Any selected frame within each 1/N s interval, the one nearest its "
+                                            "middle (static scenes: blurry frames are skipped, not their interval)"),
+               ("EVEN", "Even Steps", "Only the frame at each 1/N s step; steps whose frame isn't selected are "
+                                      "left out (4D shots need even time steps)")])
+    decoder_threads: bpy.props.IntProperty(name="Decoder Threads", default=0, min=0, max=64,
+                                           description="OpenCV decoder threads; 0 = the preferences' default. "
+                                                       "Never changes the result")
 
-    def compute(self, inputs, values):
-        scores = inputs["scores"]
+    def picks(self, inputs, values) -> tuple[list, dict]:
+        """(captures with the picked frame indices and times, info per capture). Cheap: numpy on one number
+        per decoded frame, so it runs on every evaluation (live count) and again for the job's plan."""
+        frames, sel = inputs["frames"], inputs.get("selection")
         fps, start, end = values["fps"], values["start"], values["end"]
         if fps <= 0:
             raise NodeError("frames per second must be above 0")
+        selected = None
+        if sel is not None:
+            if sel.get("domain") != frames["hash"]:
+                raise NodeError("Selection must be an Array on these Video Frames (from the same Frame Scores)")
+            try:
+                selected = arrays.by_id(sel)
+            except arrays.ArrayError as e:
+                raise NodeError(str(e)) from e
         out, info = [], {}
-        for c in scores["captures"]:
-            t, s = load_scores(Path(scores["bake_dir"]) / c["scores"])
-            if self.mode == "SHARPEST":
-                sharp, kept = sample_sharpest(t, s, fps, values["blur_ratio"], values["window"], start, end)
-                blurry = int((~sharp).sum())
-            else:
-                kept, blurry = sample_uniform(t, fps, start, end), 0
+        for c in frames["captures"]:
+            t = load_times(frames, c)
+            s = None if selected is None else selected[c["id"]].astype(bool)
+            kept = pick(t, fps, s, start, end, even=self.mode == "EVEN")
             dur = (min(end, float(t[-1])) if end > 0 else float(t[-1])) - start
             rate = len(kept) / dur if dur > 0 else 0.0
-            keep = {k: v for k, v in c.items() if k not in ("scores", "plot", "decoded_frames")}
+            keep = {k: v for k, v in c.items() if k not in ("times_file", "n")}
             out.append(dict(keep, indices=kept.tolist(), times=t[kept].round(4).tolist()))
-            info[c["id"]] = f"{len(kept)} of {len(t)} frames ({rate:.1f}/s)" + (f", {blurry} blurry" if blurry else "")
+            info[c["id"]] = f"{len(kept)} of {len(t)} frames ({rate:.1f}/s)" + (
+                f", {int((~s).sum())} not selected" if s is not None else "")
         if not any(c["indices"] for c in out):
-            raise NodeError("no frames picked: check the time range and blur ratio")
-        return {"frames": dict(type="frame_list", captures=out)}, info
+            raise NodeError("no frames picked: check the time range and the Selection")
+        return out, info
+
+    def preview(self, inputs, values):
+        return self.picks(inputs, values)[1]
+
+    def job_plan(self, inputs, values):
+        caps, info = self.picks(inputs, values)
+        return {"captures": caps, "info": info}
 
     def draw_settings(self, context, layout):
         layout.prop(self, "mode", expand=True)
 
 
-class SplattingWriteFramesNode(SplattingNode, bpy.types.Node):
-    """Write only the picked frames as JPEGs"""
+class SplattingCombineFramesNode(SplattingNode, bpy.types.Node):
+    """Join any number of Frames (picked video frames, photos) into one, so one link feeds Features, pairs,
+    Undistort and training. Each capture stays its own capture (its own COLMAP camera)"""
 
-    bl_idname = "SplattingWriteFramesNode"
-    bl_label = "Write frames"
-    bl_icon = "IMAGE_DATA"
+    bl_idname = "SplattingCombineFramesNode"
+    bl_label = "Combine Frames"
+    bl_icon = "SELECT_EXTEND"
 
-    node_type = "write_frames"
-    inputs_def = (("frames", "Frame list", "frame_list", False),)
+    node_type = "combine_frames"
+    kind = "LAZY"
+    inputs_def = (("frames", "Frames", "frames", True),)
     outputs_def = (("frames", "Frames", "frames"),)
+    input_tips = {"frames": "Any number of Frames: Pick Frames outputs, Media photos, other Combine Frames"}
+    output_tips = {"frames": "All captures of the inputs, in link order"}
     required_inputs = ("frames",)
-    params_def = (("jpeg_quality", "JPEG quality", "int", dict(default=95, min=50, max=100)),)
-    perf_props = (("decoder_threads", "decoder_threads"),)
 
-    decoder_threads: bpy.props.IntProperty(name="Decoder threads", default=0, min=0, max=64)
+    def compute(self, inputs, values):
+        caps, info, spaces = [], {}, []
+        for h in inputs["frames"]:
+            spaces.append(h.get("space") or {"kind": "raw"})
+            root = Path(h.get("bake_dir") or "")
+            for c in h.get("captures", []):
+                # Each input has its own bake folder: make the image folder absolute.
+                caps.append(dict(c, dir=str(root / c["dir"])))
+                info[c["id"]] = f"{len(c.get('names', []))} frames"
+        if any(s != spaces[0] for s in spaces[1:]):
+            raise NodeError("the inputs are in different spaces (raw / undistorted): combine before Undistort")
+        ids = [c["id"] for c in caps]
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise NodeError(f"{dup[0]} comes in twice")
+        if not caps:
+            raise NodeError("the connected Frames are empty")
+        return {"frames": dict(type="frames", space=spaces[0], captures=caps)}, info
 
 
-CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingWriteFramesNode]
+CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingCombineFramesNode]
