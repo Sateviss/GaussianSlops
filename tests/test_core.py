@@ -1,0 +1,134 @@
+"""Unit tests for the add-on's bpy-free core and the worker runtime.
+
+Run with the worker env: tmp/worker-venv/Scripts/python -m pytest tests
+"""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+# The add-on package imports bpy at the top; its `core` sub-package doesn't, so import it directly.
+sys.path.insert(0, str(REPO / "splatting_blender"))
+
+from core.bakes import BakeStore  # noqa: E402
+from core.frames import sample_sharpest, sample_uniform  # noqa: E402
+from core.hashing import node_hash, stable_hash  # noqa: E402
+from core.jobs import JobManager  # noqa: E402
+from core.media import MediaError, scan  # noqa: E402
+
+
+def test_hash_ignores_key_order_and_float_noise():
+    assert stable_hash({"a": 1, "b": 0.6}) == stable_hash({"b": 0.6000000238418579, "a": 1})
+    assert stable_hash({"a": 1}) != stable_hash({"a": 2})
+
+
+def test_node_hash_depends_on_inputs_and_version():
+    base = node_hash("t", 1, {"x": 1}, {"in": "abc"})
+    assert base != node_hash("t", 2, {"x": 1}, {"in": "abc"})
+    assert base != node_hash("t", 1, {"x": 1}, {"in": "abd"})
+    assert base == node_hash("t", 1, {"x": 1}, {"in": "abc"})
+
+
+def test_sample_sharpest_matches_notebook():
+    # Notebook reference implementation (notebooks/01 sample_frames), inlined.
+    def ref(times, scores, keep_fps, blur_ratio, window):
+        s, t = np.asarray(scores), np.asarray(times)
+        local = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(s, window // 2, mode="edge"), window), axis=1)
+        sharp = s >= blur_ratio * local
+        tick = np.round(t * keep_fps).astype(int)
+        cand = np.flatnonzero(sharp)
+        order = cand[np.lexsort((np.abs(t[cand] - tick[cand] / keep_fps), tick[cand]))]
+        _, first = np.unique(tick[order], return_index=True)
+        return sharp, np.sort(order[first])
+
+    rng = np.random.default_rng(0)
+    t = np.arange(3000) / 30.0
+    s = rng.gamma(4.0, 50.0, size=t.size)
+    sharp, kept = sample_sharpest(t, s, 5, 0.6, 31)
+    rsharp, rkept = ref(t, s, 5, 0.6, 31)
+    assert np.array_equal(sharp, rsharp) and np.array_equal(kept, rkept)
+    assert 0.8 * 500 < len(kept) <= 501
+
+
+def test_sample_time_range_and_uniform():
+    t = np.arange(600) / 30.0  # 20 s
+    s = np.ones_like(t)
+    _, kept = sample_sharpest(t, s, 5, 0.6, 31, start=5.0, end=10.0)
+    assert t[kept].min() >= 5.0 and t[kept].max() <= 10.0
+    u = sample_uniform(t, 10)
+    assert len(u) == 200 and np.allclose(np.diff(t[u]), 0.1, atol=1e-6)
+
+
+def test_scan_folder(tmp_path):
+    (tmp_path / "cam").mkdir()
+    (tmp_path / "cam" / "a.mp4").write_bytes(b"x")
+    (tmp_path / "cam" / "b.jpg").write_bytes(b"x")
+    (tmp_path / "cam" / "c.JPG").write_bytes(b"x")
+    (tmp_path / "cam" / "notes.txt").write_text("x")
+    caps = scan(str(tmp_path / "cam"))
+    assert [c["id"] for c in caps] == ["cam/a", "cam/photos"]
+    assert caps[1]["files"] == ["b.jpg", "c.JPG"]
+    with pytest.raises(MediaError):
+        scan(str(tmp_path / "missing"))
+
+
+def _wait(jm, timeout=60):
+    t0 = time.time()
+    jm.tick()
+    while jm.busy and time.time() - t0 < timeout:
+        time.sleep(0.1)
+        jm.tick()
+
+
+def _prep(tmp_path, node_type, h, python, inputs=None, settings=None):
+    store = BakeStore(tmp_path)
+    out = store.partial_dir(node_type, h)
+    return lambda: dict(
+        node_type=node_type, hash=h, python=python, out_dir=out, final_dir=store.final_dir(node_type, h),
+        spec=dict(protocol=1, node_type=node_type, hash=h, settings=settings or {}, inputs=inputs or {},
+                  out_dir=str(out), tools={}))
+
+
+def test_job_manager_runs_worker_and_finalises(tmp_path):
+    """A real worker subprocess: unknown node type → failed with a message; dependents cancelled."""
+    finished = []
+    jm = JobManager(on_finished=finished.append)
+    jm.enqueue(("t", "a"), "a", False, set(), _prep(tmp_path, "nope", "h1", sys.executable))
+    jm.enqueue(("t", "b"), "b", False, {("t", "a")}, _prep(tmp_path, "nope", "h2", sys.executable))
+    _wait(jm)
+    a, b = jm.last(("t", "a")), jm.last(("t", "b"))
+    assert a.state == "failed" and "no node type" in a.error
+    assert b.state == "cancelled"
+    err = json.loads((BakeStore(tmp_path).partial_dir("nope", "h1") / "error.json").read_text())
+    assert err["ok"] is False
+    assert [j.key for j in finished] == [("t", "a"), ("t", "b")]
+
+
+def test_worker_frame_list_roundtrip(tmp_path):
+    """write_frames on a tiny synthetic clip made with OpenCV (format test only, not a capture)."""
+    import cv2
+
+    video = tmp_path / "clip.avi"
+    vw = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30, (64, 48))
+    for i in range(30):
+        vw.write(np.full((48, 64, 3), i * 8, np.uint8))
+    vw.release()
+    jm = JobManager()
+    cap = dict(id="dir/clip", kind="video", path=str(video), probe=dict(frame_count=30))
+    flist = dict(type="frame_list", hash="x", ready=True,
+                 captures=[dict(cap, indices=[0, 10, 20], times=[0.0, 0.333, 0.667])])
+    jm.enqueue(("t", "w"), "w", False, set(),
+               _prep(tmp_path, "write_frames", "hw", sys.executable, {"frames": flist}, {"jpeg_quality": 90}))
+    _wait(jm)
+    j = jm.last(("t", "w"))
+    assert j.state == "done", j.error
+    res = json.loads((BakeStore(tmp_path).final_dir("write_frames", "hw") / "result.json").read_text())
+    c = res["outputs"]["frames"]["captures"][0]
+    assert c["names"] == ["000000.jpg", "000010.jpg", "000020.jpg"] and (c["width"], c["height"]) == (64, 48)
+    assert (BakeStore(tmp_path).final_dir("write_frames", "hw") / c["dir"] / "000010.jpg").is_file()
+    assert not BakeStore(tmp_path).partial_dir("write_frames", "hw").exists()

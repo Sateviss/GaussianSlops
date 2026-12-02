@@ -1,0 +1,71 @@
+"""The timer that drives everything outside draw(): job queue, node colours, viewers, redraws."""
+
+from __future__ import annotations
+
+import bpy
+
+from . import engine
+from . import prefs as P
+
+_last = dict(gen=-1, rev=-1)
+
+
+def redraw():
+    wm = bpy.context.window_manager
+    if wm is None:
+        return
+    for w in wm.windows:
+        for a in w.screen.areas:
+            if a.type in ("NODE_EDITOR", "IMAGE_EDITOR", "STATUSBAR"):
+                a.tag_redraw()
+
+
+def step() -> bool:
+    """One tick; returns True when something changed. Headless tests call this in a loop."""
+    from .nodes.base import refresh_colors
+    from .nodes.viewer import refresh_viewers
+
+    engine.JOBS.max_cpu_jobs = max(1, int(getattr(P.prefs(), "max_cpu_jobs", 2)))
+    changed = engine.JOBS.tick()
+    if changed or engine.generation() != _last["gen"] or engine.JOBS.revision != _last["rev"]:
+        refresh_colors()
+        refresh_viewers()
+        _last.update(gen=engine.generation(), rev=engine.JOBS.revision)
+        return True
+    return False
+
+
+def tick():
+    try:
+        if step():
+            redraw()
+    except Exception:  # noqa: BLE001 - never let the timer die
+        import traceback
+
+        traceback.print_exc()
+    return 0.25 if engine.JOBS.busy else 1.0
+
+
+def run_until_idle(timeout: float = 3600.0, poll: float = 0.25) -> None:
+    """Headless: tick until no job is queued or running."""
+    import time
+
+    t0 = time.time()
+    step()
+    while engine.JOBS.busy:
+        if time.time() - t0 > timeout:
+            raise TimeoutError("bakes did not finish in time")
+        time.sleep(poll)
+        step()
+    step()
+
+
+@bpy.app.handlers.persistent
+def on_load_post(*_args):
+    engine.clear_caches()
+
+
+@bpy.app.handlers.persistent
+def on_save_post(*_args):
+    # Saving to another folder moves the scene folder (bakes are next to the .blend).
+    engine.clear_caches()

@@ -1,0 +1,9 @@
+[project]
+name = "splatting"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.marimo.runtime]
+# Run cells when the notebook opens, so results stored on disk come back after a restart.
+# Slow steps only run when their button is pressed.
+auto_instantiate = true

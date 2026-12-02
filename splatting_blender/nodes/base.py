@@ -1,0 +1,276 @@
+"""Shared node behaviour: hashing, performance settings, status line, Bake / Free / Cancel."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import bpy
+
+from .. import engine
+from .. import prefs as P
+from ..sockets import idname
+
+STATE_ICON = dict(none="DOT", error="ERROR", waiting="TIME", ready="CHECKMARK", missing="RADIOBUT_OFF",
+                  stale="FILE_REFRESH", queued="SORTTIME", running="PLAY", baked="CHECKMARK", failed="CANCEL",
+                  cancelled="CANCEL")
+STATE_TEXT = dict(none="", error="error", waiting="waiting for upstream", ready="ready", missing="not baked",
+                  stale="stale: settings or inputs changed", queued="queued", running="running", baked="baked",
+                  failed="failed", cancelled="cancelled")
+STATE_COLOR = dict(error=(0.45, 0.15, 0.15), failed=(0.45, 0.15, 0.15), missing=(0.27, 0.27, 0.27),
+                   stale=(0.42, 0.33, 0.10), queued=(0.16, 0.24, 0.38), running=(0.14, 0.30, 0.50),
+                   baked=(0.17, 0.33, 0.19))
+
+
+def on_change(self, context):
+    """update= callback of every result-changing property."""
+    engine.touch()
+
+
+def plain(v):
+    if isinstance(v, (str, int, float, bool)) or v is None:
+        return v
+    try:
+        return [plain(x) for x in v]
+    except TypeError:
+        return str(v)
+
+
+def fmt_seconds(s) -> str:
+    if s is None:
+        return "?"
+    s = int(s)
+    return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def hardware_line(prog: dict) -> str:
+    parts = []
+    g = prog.get("gpu") or {}
+    if g.get("util") is not None:
+        parts.append(f"GPU {g['util']:.0f}%")
+    if g.get("mem_used") is not None and g.get("mem_total"):
+        parts.append(f"{g['mem_used'] / 1024:.1f}/{g['mem_total'] / 1024:.0f} GB")
+    if g.get("temp") is not None:
+        parts.append(f"{g['temp']:.0f} °C")
+    if prog.get("rss") is not None:
+        parts.append(f"RAM {prog['rss'] / 1024:.1f} GB")
+    if prog.get("disk_mb"):
+        parts.append(f"disk {prog['disk_mb'] / 1024:.1f} GB")
+    return " · ".join(parts)
+
+
+def hardware_warning(prog: dict) -> str:
+    g = prog.get("gpu") or {}
+    if g.get("mem_used") and g.get("mem_total") and g["mem_used"] > 0.9 * g["mem_total"]:
+        return "VRAM above 90 %: lower batch/chunk sizes in Performance"
+    if prog.get("ram_used") and prog.get("ram_total") and prog["ram_used"] > 0.92 * prog["ram_total"]:
+        return "RAM nearly full: lower cache/read-ahead sizes in Performance"
+    return ""
+
+
+def _op(layout, idname_, text, icon, node, **kw):
+    op = layout.operator(idname_, text=text, icon=icon)
+    op.tree, op.node = node.id_data.name, node.name
+    for k, v in kw.items():
+        setattr(op, k, v)
+    return op
+
+
+class SplattingNode:
+    """Mixin for every Splatting node. Subclasses set the class attributes and sockets."""
+
+    bl_width_default = 250
+
+    node_type = ""  # bake folder name and worker entry point
+    node_version = 1  # bump when the result for the same settings changes
+    kind = "BAKED"  # BAKED (worker), LIGHT (cheap, in Blender, cached), LAZY (no computation)
+    gpu = False
+    hashed_props: tuple = ()
+    perf_props: tuple = ()  # (property, preference key or None)
+    required_inputs: tuple = ()
+    inputs_def: tuple = ()  # (identifier, label, link type, multi)
+    outputs_def: tuple = ()  # (identifier, label, link type)
+
+    last_hash: bpy.props.StringProperty(options={"HIDDEN"}, description="Hash of the last finished bake")
+    show_perf: bpy.props.BoolProperty(name="Performance", default=False)
+
+    @classmethod
+    def poll(cls, ntree):
+        return ntree.bl_idname == engine.TREE_IDNAME
+
+    def init(self, context):
+        for ident, label, link_type, multi in self.inputs_def:
+            self.inputs.new(idname(link_type), label, identifier=ident, use_multi_input=multi)
+        for ident, label, link_type in self.outputs_def:
+            self.outputs.new(idname(link_type), label, identifier=ident)
+        engine.touch()
+
+    def free(self):
+        engine.touch()
+
+    def copy(self, node):
+        self.last_hash = ""
+        engine.touch()
+
+    # ---- evaluation hooks ----------------------------------------------------------------------
+    def hashed_settings(self) -> dict:
+        return {p: plain(getattr(self, p)) for p in self.hashed_props}
+
+    def perf_settings(self) -> dict:
+        """Node values; 0 / empty means "use the machine default from the preferences". Never hashed."""
+        defaults = P.perf_defaults()
+        out = {}
+        for prop, pref_key in self.perf_props:
+            v = plain(getattr(self, prop))
+            out[prop] = defaults.get(pref_key, v) if (pref_key and not v) else v
+        return out
+
+    def convert_inputs(self, inputs: dict) -> dict:
+        return inputs
+
+    def compute(self, inputs: dict):
+        """LIGHT/LAZY nodes: return ({output id: handle data}, {info key: text})."""
+        raise NotImplementedError
+
+    # ---- drawing -------------------------------------------------------------------------------
+    def draw_settings(self, context, layout):
+        for p in self.hashed_props:
+            layout.prop(self, p, slider=True)
+
+    def draw_perf(self, context, layout):
+        if not self.perf_props:
+            return
+        row = layout.row()
+        row.prop(self, "show_perf", icon="TRIA_DOWN" if self.show_perf else "TRIA_RIGHT", emboss=False)
+        if self.show_perf:
+            col = layout.column(align=True)
+            for prop, _pref in self.perf_props:
+                col.prop(self, prop)
+            col.label(text="0 = machine default (preferences)", icon="INFO")
+
+    def draw_buttons(self, context, layout):
+        self.draw_settings(context, layout)
+        self.draw_status(context, layout, full=False)
+        self.draw_perf(context, layout)
+
+    def draw_buttons_ext(self, context, layout):
+        self.draw_settings(context, layout)
+        self.draw_status(context, layout, full=True)
+        self.draw_perf(context, layout)
+        r = engine.result(self)
+        if r.hash:
+            layout.label(text=f"hash {r.hash}", icon="KEY_HLT")
+        folder = r.bake_dir or (r.job.out_dir if r.job and r.job.out_dir else None)
+        if folder is None and self.kind == "BAKED" and r.hash:
+            from ..core.bakes import BakeStore
+
+            p = BakeStore(P.scene_dir()).partial_dir(self.node_type, r.hash)
+            folder = p if p.exists() else None
+        if folder:
+            op = layout.operator("splatting.open_folder", text="Open bake folder", icon="FILE_FOLDER")
+            op.path = str(folder)
+            self.draw_log(layout, Path(folder) / "log.txt")
+
+    def draw_log(self, layout, log: Path, lines: int = 14):
+        if not log.is_file():
+            return
+        try:
+            with open(log, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 4096))
+                tail = f.read().decode("utf-8", "replace").splitlines()[-lines:]
+        except OSError:
+            return
+        box = layout.box()
+        box.label(text="Log", icon="TEXT")
+        col = box.column(align=True)
+        col.scale_y = 0.7
+        for line in tail:
+            col.label(text=line[:120])
+
+    def draw_status(self, context, layout, full: bool):
+        r = engine.result(self)
+        col = layout.column(align=True)
+        if r.state == "running" and r.job:
+            prog = r.job.progress or {}
+            f = float(prog.get("fraction", 0.0))
+            eta = prog.get("eta")
+            text = f"{prog.get('message') or 'running'} · {f * 100:.0f}%" + (f" · {fmt_seconds(eta)} left" if eta else "")
+            col.progress(factor=f, type="BAR", text=text)
+            hw = hardware_line(prog)
+            if hw:
+                col.label(text=hw, icon="MEMORY")
+            warn = hardware_warning(prog)
+            if warn:
+                col.label(text=warn, icon="ERROR")
+        elif r.state != "none":
+            text = STATE_TEXT.get(r.state, r.state)
+            if r.state == "baked" and r.record:
+                text += f" · {fmt_seconds(r.record.get('timings', {}).get('total'))}"
+            if r.state in ("missing", "stale") and r.resumable:
+                text += " (partial bake, resumes)"
+            col.label(text=text, icon=STATE_ICON.get(r.state, "DOT"))
+        if r.error:
+            for chunk in _wrap(r.error, 60 if not full else 90)[: (2 if not full else 12)]:
+                col.label(text=chunk)
+        info = r.info or {}
+        for k, v in list(info.items())[: (6 if not full else 50)]:
+            col.label(text=f"{k}: {v}" if not str(k).startswith("_") else str(v))
+
+        if self.kind == "BAKED":
+            row = layout.row(align=True)
+            active = r.state in ("queued", "running")
+            if active:
+                _op(row, "splatting.cancel", "Cancel", "X", self)
+            else:
+                sub = row.row(align=True)
+                sub.enabled = r.state in ("missing", "stale", "failed")
+                _op(sub, "splatting.bake", "Bake", "RENDER_STILL", self)
+            sub = row.row(align=True)
+            sub.enabled = not active and (r.state in ("baked", "failed") or r.resumable)
+            _op(sub, "splatting.free", "Free", "TRASH", self)
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    out, line = [], ""
+    for word in str(text).split():
+        if len(line) + len(word) + 1 > width and line:
+            out.append(line)
+            line = word
+        else:
+            line = f"{line} {word}".strip()
+    if line:
+        out.append(line)
+    return out or [""]
+
+
+def state_color(node):
+    r = engine.result(node)
+    return STATE_COLOR.get(r.state)
+
+
+_last_colors: dict = {}
+
+
+def refresh_colors():
+    """Node colour = bake state. Called from the timer (draw code may not write to nodes)."""
+    for tree in engine.splatting_trees():
+        for n in tree.nodes:
+            if not engine.is_ours(n):
+                continue
+            c = state_color(n)
+            want = (c is not None, tuple(round(x, 3) for x in c) if c else None)
+            key = (tree.as_pointer(), n.as_pointer())
+            if _last_colors.get(key) == want:
+                continue
+            _last_colors[key] = want
+            if c is None:
+                if n.use_custom_color:
+                    n.use_custom_color = False
+            else:
+                n.use_custom_color = True
+                n.color = c
+
+
+def now() -> float:
+    return time.time()

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splatting_worker"
+version = "0.1.0"
+description = "Worker processes for the Splatting Blender add-on: one entry point per baked node."
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "scipy",
+    "opencv-python-headless",
+    "pycolmap==4.2.1",
+    "matplotlib",
+    "psutil",
+]
+
+[project.optional-dependencies]
+# torch (CUDA build) comes from the PyTorch index; gsplat is built against it (see README).
+gpu = ["torch", "transformers", "gsplat"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["splatting_worker*"]

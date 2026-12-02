@@ -1,0 +1,37 @@
+"""Splatting: the S25 video → COLMAP → Gaussian splat pipeline as a bakeable node tree (BLENDER_PLAN.md).
+
+The add-on (this package) uses only bpy, numpy and the standard library; heavy work runs in worker
+subprocesses (`python -m splatting_worker <job.json>`) from the worker environment set in the preferences.
+"""
+
+import bpy
+
+from . import engine, nodes, operators, prefs, runtime, sockets, tree, ui
+
+_CLASSES = [*sockets.CLASSES, *tree.CLASSES, *nodes.CLASSES, *prefs.CLASSES, *operators.CLASSES, *ui.CLASSES]
+
+
+def register():
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.NODE_MT_add.append(ui.draw_add_menu)
+    bpy.types.STATUSBAR_HT_header.append(ui.draw_statusbar)
+    bpy.app.handlers.load_post.append(runtime.on_load_post)
+    bpy.app.handlers.save_post.append(runtime.on_save_post)
+    bpy.app.handlers.frame_change_post.append(nodes.viewer.on_frame_change)
+    operators.ensure_timer()
+
+
+def unregister():
+    engine.JOBS.cancel_all()
+    if bpy.app.timers.is_registered(runtime.tick):
+        bpy.app.timers.unregister(runtime.tick)
+    for lst, fn in ((bpy.app.handlers.load_post, runtime.on_load_post),
+                    (bpy.app.handlers.save_post, runtime.on_save_post),
+                    (bpy.app.handlers.frame_change_post, nodes.viewer.on_frame_change)):
+        if fn in lst:
+            lst.remove(fn)
+    bpy.types.STATUSBAR_HT_header.remove(ui.draw_statusbar)
+    bpy.types.NODE_MT_add.remove(ui.draw_add_menu)
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)

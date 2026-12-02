@@ -1,0 +1,16 @@
+# Local tools (COLMAP, ffmpeg, worker venv) and scratch
+tmp/
+
+# Sample scene: media and bakes are large and machine-local
+sample/
+
+# Bake output of any scene folder
+bakes/
+*.blend1
+
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+notebooks/__marimo__/

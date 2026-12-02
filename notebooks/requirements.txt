@@ -1,0 +1,20 @@
+# Phase 1: 01_video_to_sparse.py
+marimo>=0.26
+pycolmap-cuda12==4.2.1
+numpy
+opencv-python-headless
+plotly
+viser
+wurlitzer
+
+trimesh
+scipy
+
+# 02_depth_prior.py: torch needs the CUDA build:
+#   uv pip install torch torchvision --torch-backend=cu128
+torch
+torchvision
+transformers
+
+# 03_train_gsplat.py (CUDA kernels JIT-compiled on first use with /usr/local/cuda):
+gsplat

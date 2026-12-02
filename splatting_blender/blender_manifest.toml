@@ -1,0 +1,21 @@
+schema_version = "1.0.0"
+
+id = "splatting"
+version = "0.1.0"
+name = "Splatting"
+tagline = "Video to COLMAP to Gaussian splats as a bakeable node tree"
+maintainer = "Sateviss"
+type = "add-on"
+
+website = "https://github.com/Sateviss/GaussianSlops"
+tags = ["Node", "Import-Export", "Pipeline"]
+
+blender_version_min = "5.3.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Reads media and writes bake folders next to the .blend; runs COLMAP, ffmpeg and the worker Python"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "/tests/"]
