@@ -1,17 +1,21 @@
 # Build gsplat with its CUDA kernels for the worker env (Windows).
 # Needs Visual Studio Build Tools (C++ workload) and the NVIDIA CUDA Toolkit.
-# Usage: powershell -ExecutionPolicy Bypass -File tools\build_gsplat.ps1 [-Python path\to\python.exe] [-Version 1.5.3]
 #
-# Why not `pip install gsplat`: the PyPI wheel JIT-compiles on first use, and its JIT path passes the gcc flag
-# -Wno-attributes to MSVC (fails). setup.py handles Windows but pins nvcc to -std=c++17, while torch >= 2.10
-# headers need C++20. So: source release, that one flag changed, built with setup.py.
+#   powershell -ExecutionPolicy Bypass -File tools\build_gsplat.ps1 [-Python <python.exe>] [-Version 1.5.3]
+#   powershell -ExecutionPolicy Bypass -File tools\build_gsplat.ps1 -Git <repo url> -Ref <commit>
+#
+# The source (PyPI sdist or a git commit) is built with setup.py in tmp\build. setup.py pins nvcc to -std=c++17;
+# torch >= 2.10 headers need C++20, so that flag is raised.
 param(
     [string]$Python = "$PSScriptRoot\..\tmp\worker-venv\Scripts\python.exe",
-    [string]$Version = "1.5.3"
+    [string]$Version = "1.5.3",
+    [string]$Git = "",
+    [string]$Ref = ""
 )
 $ErrorActionPreference = 'Stop'
 $Python = (Resolve-Path $Python).Path
 $build = Join-Path (Resolve-Path "$PSScriptRoot\..\tmp") "build"
+New-Item -ItemType Directory -Force $build | Out-Null
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -35,41 +39,34 @@ $env:CL = "/Zc:preprocessor"
 $env:DISTUTILS_USE_SDK = "1"
 if (-not $env:MAX_JOBS) { $env:MAX_JOBS = "8" }
 
-# Source release from PyPI, extracted into tmp\build\gsplat-<version>.
-$src = Join-Path $build "gsplat-$Version"
-& $Python -c @"
+if ($Git) {
+    $name = "gsplat-" + ($(if ($Ref) { $Ref.Substring(0, [Math]::Min(10, $Ref.Length)) } else { "head" }))
+    $src = Join-Path $build $name
+    if (-not (Test-Path $src)) { git clone --quiet $Git $src; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+    if ($Ref) { git -C $src checkout --quiet $Ref; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+    git -C $src submodule update --init --recursive --quiet
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+} else {
+    $src = Join-Path $build "gsplat-$Version"
+    & $Python -c @"
 import json, tarfile, urllib.request, pathlib, sys
-build = pathlib.Path(sys.argv[1]); build.mkdir(parents=True, exist_ok=True)
+build = pathlib.Path(sys.argv[1])
 meta = json.load(urllib.request.urlopen('https://pypi.org/pypi/gsplat/$Version/json'))
 url = next(u['url'] for u in meta['urls'] if u['packagetype'] == 'sdist')
 tgz = build / url.rsplit('/', 1)[1]
 if not tgz.exists(): urllib.request.urlretrieve(url, tgz)
 with tarfile.open(tgz) as t: t.extractall(build, filter='data')
-import re
-src = build / 'gsplat-$Version'
-setup = src / 'setup.py'
-setup.write_text(setup.read_text().replace('"-std=c++17"', '"-std=c++20"'))
-# MSVC mangles top-level const on by-value parameters; nvcc's host pass drops it. Declarations (cl.exe) and
-# definitions (nvcc) then name different symbols (LNK2001). By-value parameters without top-level const mangle
-# the same on both sides (same fix as gsplat PR #1055, item 4).
-types = r'at::Tensor|at::optional<at::Tensor>|std::optional<at::Tensor>|c10::optional<at::Tensor>|uint32_t|int32_t|int64_t|uint64_t|bool|float|double|int'
-param = re.compile(r'(^[ \t]*|[(,][ \t]*)const[ \t]+(' + types + r')[ \t]+(\w+)(?=[ \t]*(?:[,)=]|//|/\*|$))', re.M)
-changed = 0
-for f in (src / 'gsplat' / 'cuda').rglob('*'):
-    if f.suffix in ('.h', '.cuh', '.cu', '.cpp'):
-        text = f.read_text(encoding='utf-8')
-        new = param.sub(lambda m: f'{m.group(1)}{m.group(2)} {m.group(3)}', text)
-        if new != text:
-            f.write_text(new, encoding='utf-8'); changed += 1
-print('source:', src, '| files with by-value const params stripped:', changed)
 "@ $build
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
+$setup = Join-Path $src "setup.py"
+(Get-Content $setup -Raw).Replace('"-std=c++17"', '"-std=c++20"') | Set-Content $setup -NoNewline -Encoding utf8
 
-Write-Host "Building gsplat $Version : CUDA_HOME=$env:CUDA_HOME arch=$env:TORCH_CUDA_ARCH_LIST jobs=$env:MAX_JOBS"
+Write-Host "Building gsplat from $src : CUDA_HOME=$env:CUDA_HOME arch=$env:TORCH_CUDA_ARCH_LIST jobs=$env:MAX_JOBS"
 & $Python -m pip install --no-build-isolation --no-deps --force-reinstall $src
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Push-Location $env:TEMP
-& $Python -c "from gsplat.cuda._backend import _C;print('gsplat kernels:', 'OK' if _C is not None else 'MISSING')"
+& $Python -c "import gsplat;from gsplat.cuda._backend import _C;print('gsplat', gsplat.__version__, 'kernels:', 'OK' if _C is not None else 'MISSING')"
 $code = $LASTEXITCODE
 Pop-Location
 exit $code

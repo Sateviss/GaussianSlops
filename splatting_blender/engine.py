@@ -19,6 +19,7 @@ from . import prefs as P
 from .core.bakes import BakeStore
 from .core.hashing import node_hash, output_hash
 from .core.jobs import JobManager
+from .sockets import convert_value, link_type_of
 
 TREE_IDNAME = "SplattingTreeType"
 WORKER_PROTOCOL = 1
@@ -29,9 +30,11 @@ class NodeError(Exception):
 
 
 class Result:
-    __slots__ = ("hash", "state", "outputs", "inputs", "error", "info", "job", "bake_dir", "record", "resumable")
+    __slots__ = ("hash", "state", "outputs", "inputs", "values", "error", "info", "job", "bake_dir", "record",
+                 "resumable")
 
     def __init__(self):
+        self.values: dict = {}
         self.hash = ""
         self.state = "none"  # none, error, waiting, ready, missing, stale, queued, running, baked, failed
         self.outputs: dict = {}
@@ -164,24 +167,33 @@ class _Evaluator:
             return None
         return self.node(sock.node).outputs.get(sock.identifier)
 
-    def inputs(self, n) -> dict:
-        d = {}
+    def inputs(self, n) -> tuple[dict, dict]:
+        """(data handles per input socket, values of parameter sockets)."""
+        d, values = {}, {}
+        params = n.param_ids()
         for s in n.inputs:
-            hs = [self.handle_from(source_socket(l)) for l in _input_links(s)]
+            links = _input_links(s)
+            hs = [self.handle_from(source_socket(l)) for l in links]
+            if s.identifier in params:
+                kind = link_type_of(s.bl_idname)
+                if links and (not hs or hs[0] is None or "value" not in hs[0]):
+                    raise NodeError(f"{s.name}: the linked node has an error")
+                values[s.identifier] = convert_value(hs[0]["value"] if links else s.default_value, kind)
+                continue
             hs = [h for h in hs if h is not None]
             d[s.identifier] = hs if s.is_multi_input else (hs[0] if hs else None)
-        return d
+        return d, values
 
     def _eval(self, n, r: Result):
-        inputs = self.inputs(n)
+        inputs, values = self.inputs(n)
         for sid in n.required_inputs:
             if not inputs.get(sid):
                 raise NodeError(f"connect {n.inputs[sid].name}")
         inputs = n.convert_inputs(inputs)
-        r.inputs = inputs
+        r.inputs, r.values = inputs, values
         in_hashes = {k: ([h["hash"] for h in v] if isinstance(v, list) else (v["hash"] if v else None))
                      for k, v in inputs.items()}
-        r.hash = node_hash(n.node_type, n.node_version, n.hashed_settings(), in_hashes)
+        r.hash = node_hash(n.node_type, n.node_version, n.hashed_settings(values), in_hashes)
         flat = [h for v in inputs.values() for h in (v if isinstance(v, list) else [v] if v else [])]
         ready = all(h.get("ready") for h in flat)
         not_ready = {s.identifier: dict(type=s.link_type, hash=output_hash(r.hash, s.identifier), ready=False)
@@ -196,7 +208,7 @@ class _Evaluator:
                 _light_cache.move_to_end(key)
                 outs, info = _light_cache[key]
             else:
-                outs, info = n.compute(inputs)
+                outs, info = n.compute(inputs, values)
                 _light_cache[key] = (outs, info)
                 while len(_light_cache) > _LIGHT_CACHE_SIZE:
                     _light_cache.popitem(last=False)
@@ -306,7 +318,7 @@ def _prepare(tree_name: str, node_name: str) -> dict:
     out_dir = store.partial_dir(n.node_type, r.hash)
     spec = dict(
         protocol=WORKER_PROTOCOL, node_type=n.node_type, node_version=n.node_version, hash=r.hash,
-        settings=n.hashed_settings(), perf=n.perf_settings(), inputs=r.inputs, tools=P.tool_paths(),
+        settings=n.hashed_settings(r.values), perf=n.perf_settings(), inputs=r.inputs, tools=P.tool_paths(),
         out_dir=str(out_dir), scene_dir=str(store.scene_dir), gpu=n.gpu, node=node_name, tree=tree_name,
     )
     return dict(node_type=n.node_type, hash=r.hash, spec=spec, out_dir=out_dir,

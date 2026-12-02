@@ -1,6 +1,8 @@
 """Open a scene in Blender with the frames tree on screen and start baking it (headed demo).
 
-    blender <scene>.blend --python tools/demo.py -- <media file or folder> [--no-bake]
+    blender <scene>.blend --python tools/demo.py -- <media file or folder> [--no-bake] [--math]
+
+--math drives Pick frames' fps from utility nodes (Value 2.5 × Math Multiply 2 = 5).
 
 Uses the installed add-on (tools/dev_install.py). Lays out a Splatting node editor with the sidebar's
 Splatting tab and an Image Editor for the Viewer, creates the tree "Frames" if the file has none, then
@@ -29,6 +31,15 @@ def setup():
         tree = next(iter(engine.splatting_trees()), None)
         if tree is None:
             tree = operators.build_frames_tree("Frames", media, folder=Path(media).is_dir())
+            if "--math" in args:
+                pick = tree.nodes["Pick frames"]
+                value = tree.nodes.new("SplattingValueNode")
+                value.value, value.location = 2.5, (pick.location.x - 520, pick.location.y - 330)
+                mul = tree.nodes.new("SplattingMathNode")
+                mul.operation, mul.location = "MULTIPLY", (pick.location.x - 300, pick.location.y - 330)
+                next(s for s in mul.inputs if s.identifier == "b").default_value = 2.0
+                tree.links.new(value.outputs["value"], next(s for s in mul.inputs if s.identifier == "a"))
+                tree.links.new(mul.outputs["value"], next(s for s in pick.inputs if s.identifier == "fps"))
         win = bpy.context.window_manager.windows[0]
         screen = win.screen
         big = max(screen.areas, key=lambda a: a.width * a.height)

@@ -20,8 +20,10 @@ an input or setting changes). Design: [`BLENDER_PLAN.md`](BLENDER_PLAN.md) (node
 
 Milestones from the plan (§10):
 
-- [x] **M0 setup**: extension skeleton, preferences (tool paths with auto-detection, perf defaults), Check setup, worker package, worker env on Windows incl. gsplat.
+- [x] **M0 setup**: extension skeleton, preferences (tool paths with auto-detection, perf defaults), Check setup, worker package, worker env on Windows (torch, pycolmap, transformers).
 - [x] **M1 bake engine**: Media → Frame scores → Pick frames → Write frames → Viewer. Merkle hashes, missing/stale/queued/running/baked/failed states, node colours, dependency-ordered baking, one GPU job + N CPU jobs, cancel (kills the process tree), logs, history, orphaned bakes, live GPU/RAM monitor (node, sidebar, status bar).
+- [x] **Parameters and utilities**: numeric node settings are input sockets (typed in, or linked like shader sockets); utility nodes Value, Integer, Boolean, Math, Clamp, Map Range, Compare, Boolean Math, Switch, Float to Integer. A linked value hashes like the same typed value.
+- [ ] **gsplat CUDA kernels on Windows**: gsplat 1.5.3 built with torch 2.15 + CUDA 13.5 + MSVC 14.52 fails to link (LNK2001 on the explicitly instantiated `launch_rasterize_to_pixels_2dgs_bwd_kernel` / `launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel` templates). gsplat PR #1055 (unmerged) targets CUDA 13 + MSVC builds. Needed from M6.
 - [ ] M2 SfM · M3 model editing · M4 rasters & masks · M5 dense · M6 splats · M7 polish · M8 4D points · M9 4D splats
 
 ## Setup (Windows)
@@ -36,7 +38,7 @@ Milestones from the plan (§10):
    tmp\worker-venv\Scripts\python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu134
    tmp\worker-venv\Scripts\python -m pip install -e splatting_worker transformers ninja pytest
    ```
-3. **gsplat** (needs Visual Studio Build Tools with the C++ workload and the CUDA Toolkit):
+3. **gsplat** (needs Visual Studio Build Tools with the C++ workload and the CUDA Toolkit; see Status for the link error on CUDA 13):
    ```powershell
    powershell -ExecutionPolicy Bypass -File tools\build_gsplat.ps1
    ```

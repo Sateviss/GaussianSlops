@@ -84,9 +84,10 @@ img = bpy.data.images.get("Splatting Viewer")
 check(img is not None and img.size[0] > 0, f"viewer shows {label} ({tuple(img.size) if img else None})")
 
 # Change a Pick frames setting: Write frames becomes stale, Frame scores stays baked (same hash).
+fps_socket = tree.nodes["Pick frames"].inputs["fps"]
 old_scores_hash = r["Frame scores"].hash
 old_write_hash = r["Write frames"].hash
-tree.nodes["Pick frames"].fps = 2.0
+fps_socket.default_value = 2.0
 s = states(tree)
 check(s["Write frames"] == "stale" and s["Frame scores"] == "baked", f"stale after fps change {s}")
 check(engine.results(tree)["Frame scores"].hash == old_scores_hash, "upstream hash unchanged")
@@ -102,11 +103,30 @@ orphans = BakeStore(work).orphans(engine.referenced_bakes())
 check([o["name"] for o in orphans] == [old_write_hash], f"orphans {[o['name'] for o in orphans]}")
 
 # Setting 5 fps again finds the 5 fps bake (no re-bake needed).
-tree.nodes["Pick frames"].fps = 5.0
+fps_socket.default_value = 5.0
 check(states(tree)["Write frames"] == "baked", "5 fps bake reused when settings match it again")
 
+# The same 5 fps from utility nodes (Value 2.5 × 2 via Math) hashes like the typed number: still baked.
+value = tree.nodes.new("SplattingValueNode")
+value.value = 2.5
+math_node = tree.nodes.new("SplattingMathNode")
+math_node.operation = "MULTIPLY"
+math_node.inputs["b"].default_value = 2.0
+tree.links.new(value.outputs["value"], math_node.inputs["a"])
+link = tree.links.new(math_node.outputs["value"], fps_socket)
+tree.update()
+r = engine.results(tree)
+check(r["Math"].outputs["value"]["value"] == 5.0, f"math 2.5 × 2 = {r['Math'].outputs['value'].get('value')}")
+check(r["Pick frames"].values["fps"] == 5.0 and r["Write frames"].state == "baked", "linked fps 5 reuses the bake")
+value.value = 1.5
+check(engine.results(tree)["Write frames"].state == "stale", "changing the driving Value makes the bake stale")
+check(not next(s for s in math_node.inputs if s.identifier == "c").enabled, "Math hides its unused third input")
+tree.links.remove(link)
+math_node.inputs["a"].default_value = 1.0
+check(engine.results(tree)["Pick frames"].values["fps"] == 5.0, "unlinked socket uses its typed value again")
+
 # Cancel a running bake: partial folder stays, state is not baked.
-tree.nodes["Pick frames"].fps = 3.0
+fps_socket.default_value = 3.0
 engine.bake(tree, "Write frames")
 runtime.step()
 t0 = time.time()

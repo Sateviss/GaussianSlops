@@ -9,7 +9,7 @@ import bpy
 
 from .. import engine
 from .. import prefs as P
-from ..sockets import idname
+from ..sockets import idname, value_socket
 
 STATE_ICON = dict(none="DOT", error="ERROR", waiting="TIME", ready="CHECKMARK", missing="RADIOBUT_OFF",
                   stale="FILE_REFRESH", queued="SORTTIME", running="PLAY", baked="CHECKMARK", failed="CANCEL",
@@ -89,7 +89,12 @@ class SplattingNode:
     perf_props: tuple = ()  # (property, preference key or None)
     required_inputs: tuple = ()
     inputs_def: tuple = ()  # (identifier, label, link type, multi)
+    params_def: tuple = ()  # (identifier, label, "float"/"int"/"bool", property options incl. default)
     outputs_def: tuple = ()  # (identifier, label, link type)
+
+    @classmethod
+    def param_ids(cls) -> set:
+        return {p[0] for p in cls.params_def}
 
     last_hash: bpy.props.StringProperty(options={"HIDDEN"}, description="Hash of the last finished bake")
     show_perf: bpy.props.BoolProperty(name="Performance", default=False)
@@ -101,6 +106,8 @@ class SplattingNode:
     def init(self, context):
         for ident, label, link_type, multi in self.inputs_def:
             self.inputs.new(idname(link_type), label, identifier=ident, use_multi_input=multi)
+        for ident, label, kind, opts in self.params_def:
+            self.inputs.new(value_socket(kind, **opts), label, identifier=ident)
         for ident, label, link_type in self.outputs_def:
             self.outputs.new(idname(link_type), label, identifier=ident)
         engine.touch()
@@ -113,8 +120,9 @@ class SplattingNode:
         engine.touch()
 
     # ---- evaluation hooks ----------------------------------------------------------------------
-    def hashed_settings(self) -> dict:
-        return {p: plain(getattr(self, p)) for p in self.hashed_props}
+    def hashed_settings(self, values: dict) -> dict:
+        """Result-changing settings: node properties plus the resolved parameter sockets (`values`)."""
+        return {**{p: plain(getattr(self, p)) for p in self.hashed_props}, **values}
 
     def perf_settings(self) -> dict:
         """Node values; 0 / empty means "use the machine default from the preferences". Never hashed."""
@@ -128,8 +136,9 @@ class SplattingNode:
     def convert_inputs(self, inputs: dict) -> dict:
         return inputs
 
-    def compute(self, inputs: dict):
-        """LIGHT/LAZY nodes: return ({output id: handle data}, {info key: text})."""
+    def compute(self, inputs: dict, values: dict):
+        """LIGHT/LAZY nodes: return ({output id: handle data}, {info key: text}). `values` holds the
+        parameter sockets' values (linked or typed in)."""
         raise NotImplementedError
 
     # ---- drawing -------------------------------------------------------------------------------
@@ -155,6 +164,11 @@ class SplattingNode:
 
     def draw_buttons_ext(self, context, layout):
         self.draw_settings(context, layout)
+        params = [s for s in self.inputs if s.identifier in self.param_ids() and not s.is_linked]
+        if params:
+            col = layout.column(align=True)
+            for s in params:
+                col.prop(s, "default_value", text=s.name)
         self.draw_status(context, layout, full=True)
         self.draw_perf(context, layout)
         r = engine.result(self)

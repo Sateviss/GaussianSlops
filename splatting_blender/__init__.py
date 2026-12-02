@@ -8,7 +8,8 @@ import bpy
 
 from . import engine, nodes, operators, prefs, runtime, sockets, tree, ui
 
-_CLASSES = [*sockets.CLASSES, *tree.CLASSES, *nodes.CLASSES, *prefs.CLASSES, *operators.CLASSES, *ui.CLASSES]
+# Value socket variants are created while the node modules load, so collect sockets after importing them.
+_CLASSES = [*sockets.all_classes(), *tree.CLASSES, *nodes.CLASSES, *prefs.CLASSES, *operators.CLASSES, *ui.CLASSES]
 
 
 def register():

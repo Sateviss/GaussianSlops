@@ -51,36 +51,43 @@ class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
     node_type = "pick_frames"
     kind = "LIGHT"
     inputs_def = (("scores", "Frame scores", "frame_scores", False),)
+    params_def = (
+        ("fps", "Frames per second", "float",
+         dict(default=5.0, min=0.1, soft_min=1.0, soft_max=30.0, precision=1,
+              description="Frames to keep per second of video")),
+        ("blur_ratio", "Blur ratio", "float",
+         dict(default=0.6, min=0.0, max=1.0,
+              description="A frame is blurry when its sharpness is below this × the median of its neighbours "
+                          "(Sharpest mode)")),
+        ("window", "Window", "int",
+         dict(default=31, min=5, soft_max=121, description="Neighbourhood (video frames) for the local median, odd")),
+        ("start", "Start", "float", dict(default=0.0, min=0.0, unit="TIME_ABSOLUTE")),
+        ("end", "End", "float", dict(default=0.0, min=0.0, unit="TIME_ABSOLUTE",
+                                     description="0 = to the end of the video")),
+    )
     outputs_def = (("frames", "Frame list", "frame_list"),)
     required_inputs = ("scores",)
-    hashed_props = ("mode", "fps", "blur_ratio", "window", "start", "end")
+    hashed_props = ("mode",)
 
     mode: bpy.props.EnumProperty(
         name="Mode", default="SHARPEST", update=on_change,
         items=[("SHARPEST", "Sharpest", "Drop blurry frames, keep the sharpest per interval (static scenes)"),
                ("UNIFORM", "Uniform", "Even time steps, blur ignored (4D shots)")])
-    fps: bpy.props.FloatProperty(name="Frames per second", default=5.0, min=0.1, soft_min=1.0, soft_max=30.0,
-                                 precision=1, update=on_change, description="Frames to keep per second of video")
-    blur_ratio: bpy.props.FloatProperty(
-        name="Blur ratio", default=0.6, min=0.0, max=1.0, update=on_change,
-        description="A frame is blurry when its sharpness is below this × the median of its neighbours")
-    window: bpy.props.IntProperty(name="Window", default=31, min=5, soft_max=121, step=2, update=on_change,
-                                  description="Neighbourhood (video frames) for the local median")
-    start: bpy.props.FloatProperty(name="Start", default=0.0, min=0.0, unit="TIME_ABSOLUTE", update=on_change)
-    end: bpy.props.FloatProperty(name="End", default=0.0, min=0.0, unit="TIME_ABSOLUTE", update=on_change,
-                                 description="0 = to the end of the video")
 
-    def compute(self, inputs):
+    def compute(self, inputs, values):
         scores = inputs["scores"]
+        fps, start, end = values["fps"], values["start"], values["end"]
+        if fps <= 0:
+            raise NodeError("frames per second must be above 0")
         out, info = [], {}
         for c in scores["captures"]:
             t, s = load_scores(Path(scores["bake_dir"]) / c["scores"])
             if self.mode == "SHARPEST":
-                sharp, kept = sample_sharpest(t, s, self.fps, self.blur_ratio, self.window, self.start, self.end)
+                sharp, kept = sample_sharpest(t, s, fps, values["blur_ratio"], values["window"], start, end)
                 blurry = int((~sharp).sum())
             else:
-                kept, blurry = sample_uniform(t, self.fps, self.start, self.end), 0
-            dur = (min(self.end, float(t[-1])) if self.end > 0 else float(t[-1])) - self.start
+                kept, blurry = sample_uniform(t, fps, start, end), 0
+            dur = (min(end, float(t[-1])) if end > 0 else float(t[-1])) - start
             rate = len(kept) / dur if dur > 0 else 0.0
             keep = {k: v for k, v in c.items() if k not in ("scores", "plot", "decoded_frames")}
             out.append(dict(keep, indices=kept.tolist(), times=t[kept].round(4).tolist()))
@@ -91,14 +98,6 @@ class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
 
     def draw_settings(self, context, layout):
         layout.prop(self, "mode", expand=True)
-        col = layout.column(align=True)
-        col.prop(self, "fps", slider=True)
-        if self.mode == "SHARPEST":
-            col.prop(self, "blur_ratio", slider=True)
-            col.prop(self, "window", slider=True)
-        row = layout.row(align=True)
-        row.prop(self, "start")
-        row.prop(self, "end")
 
 
 class SplattingWriteFramesNode(SplattingNode, bpy.types.Node):
@@ -112,10 +111,9 @@ class SplattingWriteFramesNode(SplattingNode, bpy.types.Node):
     inputs_def = (("frames", "Frame list", "frame_list", False),)
     outputs_def = (("frames", "Frames", "frames"),)
     required_inputs = ("frames",)
-    hashed_props = ("jpeg_quality",)
+    params_def = (("jpeg_quality", "JPEG quality", "int", dict(default=95, min=50, max=100)),)
     perf_props = (("decoder_threads", "decoder_threads"),)
 
-    jpeg_quality: bpy.props.IntProperty(name="JPEG quality", default=95, min=50, max=100, update=on_change)
     decoder_threads: bpy.props.IntProperty(name="Decoder threads", default=0, min=0, max=64)
 
 

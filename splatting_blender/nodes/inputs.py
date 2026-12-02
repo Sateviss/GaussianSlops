@@ -40,11 +40,11 @@ class SplattingMediaNode(SplattingNode, bpy.types.Node):
         except M.MediaError as e:
             raise NodeError(str(e)) from e
 
-    def hashed_settings(self) -> dict:
+    def hashed_settings(self, values) -> dict:
         # The files' identity (name, size, modified time), not where they live: moving media keeps bakes.
         return dict(captures=[[c["id"], c["sig"]] for c in self._scan()])
 
-    def compute(self, inputs):
+    def compute(self, inputs, values):
         caps = self._scan()
         ffprobe = P.tool("ffprobe")
         info = {}

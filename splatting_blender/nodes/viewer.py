@@ -114,10 +114,10 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
     follow_timeline: bpy.props.BoolProperty(name="Follow timeline", default=False,
                                             description="Item = current frame − scene start frame")
 
-    def hashed_settings(self):
+    def hashed_settings(self, values):
         return {}
 
-    def compute(self, inputs):
+    def compute(self, inputs, values):
         return {}, {}
 
     def draw_settings(self, context, layout):
@@ -125,6 +125,10 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         its = items(h)
         if h is None:
             layout.label(text="connect anything", icon="INFO")
+            return
+        if "value" in h:
+            v = h["value"]
+            layout.label(text=f"{h.get('type')}: {v:.6g}" if isinstance(v, float) else f"{h.get('type')}: {v}")
             return
         layout.label(text=f"{h.get('type')}: {len(its)} item{'s' if len(its) != 1 else ''}")
         if not h.get("ready"):
