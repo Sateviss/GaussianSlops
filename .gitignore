@@ -14,3 +14,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 notebooks/__marimo__/
+
+# Machine-local MCP server config (paths on this machine)
+.mcp.json
