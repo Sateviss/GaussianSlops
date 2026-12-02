@@ -16,7 +16,7 @@ import bpy
 from bl_ext.user_default.splatting import engine, operators
 
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-media = next((a for a in args if not a.startswith("--")), "")
+media = next((str(Path(a).resolve()) for a in args if not a.startswith("--")), "")
 bake = "--no-bake" not in args
 
 

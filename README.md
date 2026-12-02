@@ -13,7 +13,7 @@ an input or setting changes). Design: [`BLENDER_PLAN.md`](BLENDER_PLAN.md) (node
 | `splatting_blender/core/` | bpy-free pieces: hashing, media scanning, frame picking, bake folders, job queue. |
 | `splatting_worker/` | Python package for the worker env: `python -m splatting_worker <job.json>`, one entry point per baked node. |
 | `tests/` | `test_core.py` (pytest, worker env) and `blender_smoke.py` (headless Blender end-to-end). |
-| `tools/` | Setup helpers (`build_gsplat.ps1`, `dev_install.py`). |
+| `tools/` | `build_gsplat.ps1` (gsplat for Windows), `dev_install.py` (link the add-on into Blender), `demo.py` (headed demo). |
 | `tmp/` | Local tools, ignored by git: COLMAP, ffmpeg, the worker venv. |
 
 ## Status
@@ -52,6 +52,12 @@ Save the `.blend` in the scene folder (bakes go to `<scene>/bakes/<node type>/<h
 *Splatting* node editor, *Add → New frames tree* (or add nodes from the Add menu), pick the media on the
 Media node and press **Bake** on Write frames: everything upstream that is missing bakes first. The
 sidebar's *Splatting* tab lists running bakes with GPU/RAM numbers and finds orphaned bake folders.
+
+Headed demo on the sample scene (opens the window, builds the tree, starts the bake, stays open):
+
+```powershell
+& "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" sample\project.blend --python tools\demo.py -- sample\scene\scene_day\samsung_s25
+```
 
 ## Tests
 
