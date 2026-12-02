@@ -1,4 +1,4 @@
-# GaussianSlops: phone video → COLMAP → Gaussian splats, in Blender
+# GaussianSlops: video/photo -> COLMAP -> Gaussian splats, in Blender
 
 A Blender 5.3 add-on that turns videos and photos of a place into COLMAP cameras, point clouds and Gaussian splats, as a node tree. Every step is a node; slow
 steps are **baked** (run once in a worker process, cached on disk next to the `.blend`, marked stale when
