@@ -33,8 +33,12 @@ $env:PATH = "$env:CUDA_HOME\bin;$(Split-Path $Python);$env:PATH"   # nvcc and ni
 if (-not $env:TORCH_CUDA_ARCH_LIST) {
     $env:TORCH_CUDA_ARCH_LIST = & $Python -c "import torch;c=torch.cuda.get_device_capability();print(f'{c[0]}.{c[1]}')"
 }
+# CUDA 13 keeps CCCL (cuda/std/...) in include\cccl, which nvcc adds by itself and cl.exe does not.
+if (Test-Path "$env:CUDA_HOME\include\cccl") { $env:INCLUDE = "$env:CUDA_HOME\include\cccl;$env:INCLUDE" }
 # CUDA 13's CCCL headers refuse MSVC's traditional preprocessor.
-$env:NVCC_APPEND_FLAGS = (("$env:NVCC_APPEND_FLAGS -Xcompiler /Zc:preprocessor").Trim())
+# -split-compile=0 runs nvcc's optimiser for one file on all cores: a few gsplat kernels (FromWorld3DGS*Fwd)
+# take over 30 minutes on one core otherwise.
+$env:NVCC_APPEND_FLAGS = (("$env:NVCC_APPEND_FLAGS -Xcompiler /Zc:preprocessor -split-compile=0").Trim())
 $env:CL = "/Zc:preprocessor"
 $env:DISTUTILS_USE_SDK = "1"
 if (-not $env:MAX_JOBS) { $env:MAX_JOBS = "8" }
@@ -42,9 +46,12 @@ if (-not $env:MAX_JOBS) { $env:MAX_JOBS = "8" }
 if ($Git) {
     $name = "gsplat-" + ($(if ($Ref) { $Ref.Substring(0, [Math]::Min(10, $Ref.Length)) } else { "head" }))
     $src = Join-Path $build $name
+    # Drives without ownership records (exFAT, some NTFS mounts) trip git's safe.directory check: trust only
+    # this clone, only for these commands.
+    $trust = "safe.directory=$($src -replace '\\', '/')"
     if (-not (Test-Path $src)) { git clone --quiet $Git $src; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
-    if ($Ref) { git -C $src checkout --quiet $Ref; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
-    git -C $src submodule update --init --recursive --quiet
+    if ($Ref) { git -c $trust -C $src checkout --quiet $Ref; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+    git -c $trust -c "safe.directory=*" -C $src submodule update --init --recursive --quiet
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 } else {
     $src = Join-Path $build "gsplat-$Version"

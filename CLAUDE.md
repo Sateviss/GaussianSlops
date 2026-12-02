@@ -20,9 +20,9 @@ WSL). `docs/colmap_s25_splat_conversation.md` is the COLMAP settings history ("c
 - Git: push straight to `main` until there is a stable working version; after that, work through merge requests.
 
 ## Machine
-Windows 11, RTX 4070 SUPER 12 GB (driver CUDA 13.5), 19 GB RAM. Runs natively on Windows (no WSL bridge).
+Windows 11, RTX 4070 SUPER 12 GB (driver CUDA 13.5), 31 GB RAM (WSL gets 19 GB). Runs natively on Windows (no WSL bridge).
 - Repo + scene data: `D:\Projects\Splatting` (C: is nearly full). Sample scene: `sample/project.blend` + `sample/scene/` (git-ignored).
-- Local tools in `tmp/` (git-ignored, auto-detected by the add-on): `tmp/colmap/bin/colmap.exe` (4.2.1 CUDA), `tmp/ffmpeg/*/bin/ff*.exe`, `tmp/worker-venv` (Python 3.14, torch 2.15+cu134, pycolmap 4.2.1, gsplat 1.5.3 built from source by `tools/build_gsplat.ps1`).
+- Local tools in `tmp/` (git-ignored, auto-detected by the add-on): `tmp/colmap/bin/colmap.exe` (4.2.1 CUDA), `tmp/ffmpeg/*/bin/ff*.exe`, `tmp/worker-venv` (Python 3.14, torch 2.15+cu134, pycolmap 4.2.1, gsplat 1.6.0 built from the gsplat PR #1055 commit by `tools/build_gsplat.ps1`; the notebooks use the 1.5.3 API, check signatures when porting).
 - Blender 5.3 (bundled Python 3.13): `C:\Program Files\Blender Foundation\Blender 5.3\blender.exe`. Dev install: `tools/dev_install.py`.
 - The notebooks run in WSL (`~/Splatting`, pycolmap-cuda12, Python 3.12) with their data in `~/Splatting/data`.
 
