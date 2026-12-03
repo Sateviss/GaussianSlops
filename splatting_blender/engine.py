@@ -211,7 +211,7 @@ class _Evaluator:
         inputs, values = self.inputs(n)
         for sid in n.required_inputs:
             if not inputs.get(sid):
-                raise NodeError(f"connect {n.inputs[sid].name}")
+                raise NodeError(f"connect {next(s.name for s in n.inputs if s.identifier == sid)}")
         inputs = n.convert_inputs(inputs)
         r.inputs, r.values = inputs, values
         in_hashes = {k: ([h["hash"] for h in v] if isinstance(v, list) else (v["hash"] if v else None))
@@ -221,7 +221,8 @@ class _Evaluator:
         flat += [v for v in values.values() if isinstance(v, dict)]
         ready = all(h.get("ready") for h in flat)
         out_hashes = {s.identifier: n.output_hash(r.hash, s.identifier) for s in n.outputs}
-        not_ready = {sid: dict(type=n.outputs[sid].link_type, hash=oh, ready=False) for sid, oh in out_hashes.items()}
+        outs_by_id = {s.identifier: s for s in n.outputs}  # by identifier: a key lookup skips hidden sockets
+        not_ready = {sid: dict(type=outs_by_id[sid].link_type, hash=oh, ready=False) for sid, oh in out_hashes.items()}
 
         if n.kind != "BAKED":
             if not ready:

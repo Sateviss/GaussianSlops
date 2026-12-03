@@ -144,6 +144,8 @@ MENU = [
     ("Math", "SplattingMathMenu", ["SplattingMathNode", "SplattingClampNode", "SplattingMapRangeNode",
                                    "SplattingCompareNode", "SplattingBooleanMathNode", "SplattingSwitchNode",
                                    "SplattingFloatToIntNode", "SplattingRollingNode"]),
+    ("Vector", "SplattingVectorMenu", ["SplattingCombineXYZNode", "SplattingSeparateXYZNode",
+                                       "SplattingVectorMathNode"]),
     ("Utility", "SplattingUtilityMenu", ["SplattingViewerNode"]),
     # Blender's own layout nodes: the evaluation follows reroutes and ignores frames.
     ("Layout", "SplattingLayoutMenu", ["NodeFrame", "NodeReroute"]),

@@ -6,7 +6,7 @@ the handle that defines it (`domain`), so arrays from different domains never mi
 and consumers check `domain` and the group sizes, and report a mismatch on the node.
 
 Handle:
-    {"type": "array", "domain": <hash of the defining handle>, "dtype": "float" | "int" | "bool",
+    {"type": "array", "domain": <hash of the defining handle>, "dtype": "float" | "int" | "bool" | "vector",
      "groups": [{"id": <capture id or "all">, "n": <elements>, "file": <npz, relative to bake_dir>, "key": <name>}],
      "bake_dir": …}                                  # baked arrays
 or, for arrays computed in Blender (math nodes), the values in memory: "values": [np.ndarray per group] and no
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-DTYPES = {"float": np.float64, "int": np.int64, "bool": np.bool_}
+DTYPES = {"float": np.float64, "int": np.int64, "bool": np.bool_, "vector": np.float64}  # vector: n × 3
 _cache: OrderedDict = OrderedDict()
 _CACHE_SIZE = 64
 
@@ -34,6 +34,8 @@ def is_array(h) -> bool:
 
 
 def dtype_name(a: np.ndarray) -> str:
+    if a.ndim == 2:
+        return "vector"
     if a.dtype == np.bool_:
         return "bool"
     return "int" if np.issubdtype(a.dtype, np.integer) else "float"
@@ -95,6 +97,8 @@ def elementwise(fn, args: list) -> tuple[object, dict | None]:
     arrays = [a for a in args if is_array(a)]
     if not arrays:
         return fn(*args), None
+    if any(a.get("dtype") == "vector" for a in arrays):
+        raise ArrayError("this node works on numbers, not vectors: split them with Separate XYZ")
     tpl = same_domain(arrays)
     per = [load(a) if is_array(a) else None for a in args]
     out = []
@@ -106,7 +110,8 @@ def elementwise(fn, args: list) -> tuple[object, dict | None]:
 
 def describe(h: dict) -> str:
     """'yes/no array, 2 groups, 8510 values'."""
-    kind = {"bool": "yes/no", "int": "integer", "float": "number"}.get(h.get("dtype"), h.get("dtype") or "")
+    kind = {"bool": "yes/no", "int": "integer", "float": "number", "vector": "vector"}.get(h.get("dtype"),
+                                                                                           h.get("dtype") or "")
     k, n = len(h.get("groups", [])), sum(int(g.get("n", 0)) for g in h.get("groups", []))
     return f"{kind} array, {k} group{'s' if k != 1 else ''}, {n} value{'s' if n != 1 else ''}"
 
@@ -117,6 +122,9 @@ def summary_rows(h: dict) -> list[tuple[str, str]]:
     for g, a in zip(h["groups"], load(h)):
         if len(a) == 0:
             rows.append((g["id"], "empty"))
+        elif a.ndim == 2:
+            m = a.mean(0)
+            rows.append((g["id"], f"{len(a)} vectors, mean ({m[0]:.3g}, {m[1]:.3g}, {m[2]:.3g})"))
         elif a.dtype == np.bool_:
             rows.append((g["id"], f"{int(a.sum())} of {len(a)} true ({a.mean():.0%})"))
         else:
@@ -137,8 +145,11 @@ def plot_spec(entries: list[tuple[str, dict]], folder: Path, out_png: Path) -> d
         root = Path(fh.get("bake_dir") or "")
         for g in fh["groups"]:
             title = f"{name} · {g['id']}" if name else g["id"]
-            panels.append(dict(title=title, dtype=h.get("dtype", "float"), file=str(root / g["file"]),
-                               key=g.get("key", "values")))
+            base = dict(file=str(root / g["file"]), key=g.get("key", "values"))
+            if h.get("dtype") == "vector":  # one panel per component
+                panels += [dict(base, title=f"{title} · {c}", dtype="float", component=i) for i, c in enumerate("XYZ")]
+            else:
+                panels.append(dict(base, title=title, dtype=h.get("dtype", "float")))
     return dict(out=str(out_png), panels=panels)
 
 

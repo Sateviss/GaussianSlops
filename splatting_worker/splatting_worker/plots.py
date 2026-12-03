@@ -1,7 +1,7 @@
 """Plots for the Viewer node: python -m splatting_worker --plot <spec.json>
 
 spec: {"out": <png path>, "panels": [{"title": str, "dtype": "float" | "int" | "bool", "file": <npz path>,
-       "key": str}]}
+       "key": str, "component": index into the rows of an n × 3 vector Array (optional)}]}
 Panels are stacked top to bottom, elements in order along x (one shared x axis when every panel has the same
 number of elements, e.g. several Arrays on the same Video Frames). Numbers: a line. Yes/no: a green background
 with a red line per false element.
@@ -72,6 +72,8 @@ def main(spec_path: str) -> int:
             with np.load(p["file"]) as z:
                 files[p["file"]] = {k: z[k] for k in z.files}
         a = files[p["file"]][p.get("key", "values")]
+        if "component" in p:  # one component of a vector Array (n × 3)
+            a = a[:, p["component"]]
         panels.append((p["title"], p["dtype"], a.astype(bool) if p["dtype"] == "bool" else a.astype(np.float64)))
     plot_panels(panels, Path(spec["out"]))
     return 0

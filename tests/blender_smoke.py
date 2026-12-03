@@ -390,7 +390,7 @@ if s["Mapper"] == "baked":
         tree.links.new(tree.nodes["Mapper"].outputs["points"], fp_out.inputs["points"])
         tree.links.new(inv.outputs["value"], fp_out.inputs["selection"])
         paint = tree.nodes.new("SplattingSetPointColourNode")
-        paint.colour = (1.0, 0.0, 0.0)
+        next(s for s in paint.inputs if s.identifier == "colour").default_value = (1.0, 0.0, 0.0)
         tree.links.new(fp_out.outputs["points"], paint.inputs["points"])
         tree.links.new(paint.outputs["points"], vf.inputs["data"])
         vf.colour_by_array = False
@@ -423,6 +423,56 @@ if s["Mapper"] == "baked":
         check(r[fp_paint.name].state == "ready" and r[fp_paint.name].outputs["points"]["n"] == want
               and r[fp_paint.name].outputs["points"].get("colour"),
               f"filter after a repaint: {r[fp_paint.name].state} {r[fp_paint.name].error}")
+        # Vectors: Combine XYZ (error, 0.5, 0) → vector Array → Set Point Colour → Viewer colours; Separate XYZ and
+        # Vector Math give the components back; a number node refuses vectors.
+        def sk(n, ident, out=False):
+            return next(s for s in (n.outputs if out else n.inputs) if s.identifier == ident)
+
+        cxyz = tree.nodes.new("SplattingCombineXYZNode")
+        tree.links.new(pm.outputs["error"], sk(cxyz, "x"))
+        sk(cxyz, "y").default_value = 0.5
+        sxyz = tree.nodes.new("SplattingSeparateXYZNode")
+        tree.links.new(sk(cxyz, "vector", True), sk(sxyz, "vector"))
+        vlen = tree.nodes.new("SplattingVectorMathNode")
+        vlen.operation = "LENGTH"
+        sk(vlen, "a").default_value = (3.0, 4.0, 0.0)
+        vdot = tree.nodes.new("SplattingVectorMathNode")
+        vdot.operation = "DOT_PRODUCT"
+        tree.links.new(sk(cxyz, "vector", True), sk(vdot, "a"))
+        sk(vdot, "b").default_value = (1.0, 2.0, 0.0)
+        bad = tree.nodes.new("SplattingMathNode")
+        tree.links.new(sk(cxyz, "vector", True), sk(bad, "a"))
+        r = engine.results(tree)
+        vec = r[cxyz.name].outputs["vector"]
+        va = A.load(vec)[0] if A.is_array(vec) else np.zeros((0, 3))
+        check(vec.get("dtype") == "vector" and va.shape == (len(e), 3) and np.allclose(va[:, 0], e) and np.allclose(va[:, 1], 0.5),
+              f"Combine XYZ: {vec.get('dtype')} {va.shape} {r[cxyz.name].error}")
+        sx = r[sxyz.name].outputs["x"]
+        check(A.is_array(sx) and np.allclose(A.load(sx)[0], e) and r[sxyz.name].outputs["y"].get("dtype") == "float",
+              f"Separate XYZ: {r[sxyz.name].error}")
+        check(r[vlen.name].outputs["value"].get("value") == 5.0 and not sk(vlen, "vector", True).enabled,
+              f"Vector Math Length: {r[vlen.name].outputs['value']}")
+        check(np.allclose(A.load(r[vdot.name].outputs["value"])[0], e + 1.0), f"Vector Math Dot per element: {r[vdot.name].error}")
+        check(r[bad.name].state == "error" and "vector" in r[bad.name].error, f"Math refuses vectors: {r[bad.name].state} {r[bad.name].error}")
+        tree.nodes.remove(bad)
+        paint3 = tree.nodes.new("SplattingSetPointColourNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], paint3.inputs["points"])
+        tree.links.new(sk(cxyz, "vector", True), sk(paint3, "colour"))
+        fp3 = tree.nodes.new("SplattingFilterPointsNode")  # a filter after the repaint keeps each point's colour
+        tree.links.new(paint3.outputs["points"], fp3.inputs["points"])
+        tree.links.new(cmp_.outputs["value"], fp3.inputs["selection"])
+        v3d = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(fp3.outputs["points"], v3d.inputs["data"])
+        V.refresh(v3d)
+        o3 = next((o for o in bpy.data.objects if o.name.startswith(f"{v3d.name}: ") and o.type == "POINTCLOUD"), None)
+        c3 = np.zeros(len(o3.data.points) * 4, np.float32) if o3 else np.zeros(4)
+        if o3:
+            o3.data.attributes["Col"].data.foreach_get("color_srgb", c3)
+        c3 = c3.reshape(-1, 4)
+        kept_e = e[e <= 1.0]
+        check(o3 is not None and len(c3) == want and np.allclose(c3[:, 0], np.clip(kept_e, 0, 1), atol=0.01)
+              and np.allclose(c3[:, 1], 0.5, atol=0.01), f"points coloured by a vector Array, filtered after: {r[paint3.name].error if o3 is None else len(c3)}")
+
         pm2 = tree.nodes.new("SplattingPointMetricsNode")
         tree.links.new(fp.outputs["points"], pm2.inputs["points"])
         engine.bake(tree, pm2.name)

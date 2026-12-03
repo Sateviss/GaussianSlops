@@ -9,7 +9,7 @@ import numpy as np
 
 from ..core import arrays
 from ..engine import NodeError
-from .base import SplattingNode, on_change
+from .base import SplattingNode
 
 
 def keep_mask(h: dict) -> np.ndarray | None:
@@ -112,8 +112,8 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
 
 
 class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
-    """Show these points in one colour in the Viewer (e.g. the points a filter removes: Boolean Math Not on the
-    Selection → Filter Points → Set Point Colour). The points themselves are unchanged"""
+    """Colour these points in the Viewer: one colour, or one per point from a vector Array (r, g, b in 0..1, e.g.
+    Combine XYZ of Map Range results) or a number Array (grey). The points themselves are unchanged"""
 
     bl_idname = "SplattingSetPointColourNode"
     bl_label = "Set Point Colour"
@@ -121,27 +121,41 @@ class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
 
     kind = "LIGHT"
     node_type = "set_point_colour"
-    node_version = 1
+    node_version = 2  # 2: Colour is an input (a colour or an Array)
     inputs_def = (("points", "Points", "points", False),)
     input_tips = {"points": "The points to colour"}
+    params_def = (("colour", "Colour", "vector",
+                   dict(default=(0.9, 0.1, 0.1), subtype="COLOR", min=0.0, max=1.0, array=True,
+                        description="One colour for every point, or an Array measured on these Points: vectors "
+                                    "(r, g, b in 0..1) or numbers (grey, 0 = black, 1 = white)")),)
     outputs_def = (("points", "Points", "points"),)
-    output_tips = {"points": "The same points, shown in the Colour by the Viewer. Arrays measured on the input "
-                             "Points still fit them"}
+    output_tips = {"points": "The same points, shown in these colours by the Viewer. Arrays measured on the input "
+                             "Points still fit them, and Filter Points keeps the colours"}
     required_inputs = ("points",)
-    hashed_props = ("colour",)
-
-    colour: bpy.props.FloatVectorProperty(name="Colour", subtype="COLOR", size=3, min=0.0, max=1.0,
-                                          default=(0.9, 0.1, 0.1), update=on_change,
-                                          description="Colour of every point in the Viewer")
 
     def compute(self, inputs, values):
-        pts = inputs["points"]
+        pts, col = inputs["points"], values["colour"]
         out = {k: v for k, v in pts.items() if k not in ("hash", "ready", "domain")}
-        out.update(colour=[round(float(c), 4) for c in self.colour], aliases=same_points(pts))
+        if arrays.is_array(col):
+            if col.get("domain") not in same_points(pts):
+                raise NodeError("Colour must be an Array on these Points (measured on the Points linked here)")
+            try:
+                v = arrays.load(col)[0].astype(np.float64)
+            except arrays.ArrayError as e:
+                raise NodeError(str(e)) from e
+            rgb = np.clip(v if v.ndim == 2 else np.repeat(v[:, None], 3, axis=1), 0.0, 1.0)
+            keep = keep_mask(pts)
+            if keep is not None:  # one colour per point of the points file, so later filters keep them right
+                full = np.full((len(keep), 3), 0.5)
+                full[keep] = rgb
+                rgb = full
+            tag = hashlib.sha1(f"{pts['hash']}|{col.get('hash')}".encode()).hexdigest()[:16]
+            out["colour"] = dict(type="array", domain=out.get("source", pts["hash"]), dtype="vector",
+                                 hash=f"colour_{tag}", groups=[dict(id="all", n=len(rgb))], values=[rgb])
+        else:
+            out["colour"] = [round(float(c), 4) for c in col]
+        out["aliases"] = same_points(pts)
         return {"points": out}, {}
-
-    def draw_settings(self, context, layout):
-        layout.prop(self, "colour", text="")
 
 
 CLASSES = [SplattingPointMetricsNode, SplattingFilterPointsNode, SplattingSetPointColourNode]

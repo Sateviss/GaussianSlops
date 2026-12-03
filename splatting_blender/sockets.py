@@ -27,13 +27,16 @@ LINK_TYPES = {
 
 
 # Value links (shader-editor style): a handle {"type": "float", "value": 5.0}. Unlinked value sockets show
-# their own default_value on the node; float/int/bool convert into each other implicitly. A value socket made
-# with `array=True` (diamond, like a Geometry Nodes field) also takes an Array and then works per element.
+# their own default_value on the node; float/int/bool convert into each other implicitly and into a vector
+# (x = y = z), never back. A value socket made with `array=True` (diamond, like a Geometry Nodes field) also
+# takes an Array and then works per element. A vector is three numbers ([x, y, z]; a colour is r, g, b).
 VALUE_TYPES = {
     "float": ("Float", "Value", (0.63, 0.63, 0.63, 1.0)),
     "int": ("Int", "Integer", (0.35, 0.55, 0.36, 1.0)),
     "bool": ("Bool", "Boolean", (0.80, 0.65, 0.84, 1.0)),
+    "vector": ("Vector", "Vector", (0.39, 0.39, 0.78, 1.0)),
 }
+NUMBER_TYPES = ("float", "int", "bool")
 LINK_TYPES.update(VALUE_TYPES)
 
 
@@ -44,7 +47,7 @@ def idname(link_type: str) -> str:
 IDNAME_TO_TYPE = {idname(t): t for t in LINK_TYPES}
 
 # Extra links allowed besides same-type ones: (from type, to type).
-CONVERSIONS = {(a, b) for a in VALUE_TYPES for b in VALUE_TYPES}
+CONVERSIONS = {(a, b) for a in NUMBER_TYPES for b in (*NUMBER_TYPES, "vector")}
 
 
 def link_type_of(socket_idname: str) -> str | None:
@@ -73,6 +76,12 @@ def compatible(from_idname: str, to_idname: str) -> bool:
 
 
 def convert_value(v, kind: str):
+    if kind == "vector":
+        if isinstance(v, (int, float, bool)):
+            return [float(v)] * 3
+        return [float(x) for x in list(v)[:3]]
+    if isinstance(v, (list, tuple)) or hasattr(v, "__len__") and not isinstance(v, str):
+        raise ValueError("a vector can't go into a single number: split it with Separate XYZ")
     if kind == "bool":
         return bool(v)
     if kind == "int":
@@ -101,6 +110,8 @@ def _value_prop(kind: str, opts: dict):
         return bpy.props.FloatProperty(**o)
     if kind == "int":
         return bpy.props.IntProperty(**o)
+    if kind == "vector":
+        return bpy.props.FloatVectorProperty(size=3, **o)
     return bpy.props.BoolProperty(**o)
 
 
@@ -110,6 +121,10 @@ def _make_value_socket(kind: str, name: str, opts: dict, array: bool = False):
     def draw(self, context, layout, node, text):
         if self.is_output or self.is_linked:
             layout.label(text=text or label)
+        elif kind == "vector" and opts.get("subtype") != "COLOR":
+            col = layout.column(align=True)
+            col.label(text=text or label)
+            col.prop(self, "default_value", text="")
         else:
             layout.prop(self, "default_value", text=text or label, slider=kind != "bool" and "min" in opts and "max" in opts)
 

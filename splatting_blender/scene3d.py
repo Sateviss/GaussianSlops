@@ -212,6 +212,11 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
     extra = extra or []
     if 0 <= colour_by < len(extra):
         rgb = ramp(extra[colour_by][1][order])
+    elif arrays.is_array(h.get("colour")):  # Set Point Colour: one colour per point of the points file
+        try:
+            rgb = arrays.load(h["colour"])[0][order].astype(np.float32)
+        except (arrays.ArrayError, IndexError):
+            rgb = np.full((n, 3), 0.5, np.float32)
     elif h.get("colour"):
         rgb = np.tile(np.asarray(h["colour"][:3], np.float32), (n, 1))
     elif "rgb" in z:

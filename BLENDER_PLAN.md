@@ -186,7 +186,8 @@ they describe, tied to it by the domain's identity.
   as Geometry Nodes draws fields. A single-number setting (Pick Frames' fps) refuses an Array with an error on
   the node.
 - **Consumers**: Pick Frames (Selection), Filter nodes (Selection = a bool Array), the Viewer (summary per group and
-  a plot; several Arrays stack as panels of one plot; Points coloured by an Array through the point-display modifier, §8).
+  a plot; several Arrays stack as panels of one plot, a vector Array as one panel per component; Points coloured by an Array: Set Point Colour, or the Viewer's Colour by Array).
+- **Vector Arrays** (dtype `vector`, n × 3: positions, directions, colours as r, g, b) and a **Vector** value socket (one vector; numbers convert into it as x = y = z, never back). **Combine XYZ**, **Separate XYZ** and **Vector Math** (Blender's operations; a Vector and a Value output, one shown per operation) work on single vectors or per element, numbers and number Arrays broadcasting to all three components. The number math nodes refuse vectors with an error.
 - **Measures**: nodes that compute an expensive per-element number output it as an Array (Frame Scores:
   Sharpness; Point metrics: reprojection error, view count, triangulation angle; Multi-view votes: Agree and
   See-past; Isolation; …). Cheap per-element measures can be Array outputs of the data node itself (Splats:
@@ -339,7 +340,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 | Filter | In → Out | Notes |
 |---|---|---|
 | Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Metrics) honour the mask. The Viewer shows only the kept points, with Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
-| Set Point Colour (Li) | Points → Points | one colour for every point in the Viewer (`colour` in the handle; Colour by Array wins). The same points: Arrays and Selections measured on the input still fit (`aliases`), and a later Filter keeps the colour |
+| Set Point Colour (Li) | Points + Colour (a colour, or a vector Array of r, g, b per point, or a number Array = grey) → Points | the Viewer's colours (`colour` in the handle: a list, or a vector Array over the points file so later filters keep each point's colour; Colour by Array wins). The same points: Arrays and Selections measured on the input still fit (`aliases`) |
 | Filter Splats | Splats + Selection → Splats | |
 | Select Cameras | Cameras + Selection (or the node's own capture / every N-th / time-range options) → Cameras | |
 
