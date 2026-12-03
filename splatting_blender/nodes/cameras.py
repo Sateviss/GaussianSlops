@@ -221,30 +221,47 @@ def chosen_markers(h: dict, text: str) -> tuple[np.ndarray, np.ndarray]:
     return ids, corners
 
 
+# 3D link types Align and Scale carry through (each one an optional input → output pair). Any handle with
+# `coords` (core/coords.py) works: adding a type here is all it takes.
+GEOMETRY = (("cameras", "Cameras"), ("points", "Points"), ("markers", "Markers"))
+
+
 def _apply(inputs: dict, m: np.ndarray, aligned: bool) -> dict:
-    outs = {"cameras": CO.with_coords(inputs["cameras"], m, aligned)}
-    if inputs.get("points"):
-        outs["points"] = CO.with_coords(inputs["points"], m, aligned)
-    return outs
+    return {t: CO.with_coords(inputs[t], m, aligned) for t, _label in GEOMETRY if inputs.get(t)}
 
 
 class _CoordsNode(SplattingNode):
     kind = "LIGHT"
-    inputs_def = (("cameras", "Cameras", "cameras", False), ("points", "Points", "points", False),
-                  ("markers", "Markers", "markers", False))
-    outputs_def = (("cameras", "Cameras", "cameras"), ("points", "Points", "points"))
-    required_inputs = ("cameras",)
+    inputs_def = tuple((t, label, t, False) for t, label in GEOMETRY)
+    outputs_def = tuple((t, label, t) for t, label in GEOMETRY)
 
-    def check(self, inputs):
-        if not CO.same_model(inputs["cameras"], inputs.get("points"), inputs.get("markers")):
-            raise NodeError("Cameras, Points and Markers must come from the same model")
-        if self.outputs["points"].is_linked and not inputs.get("points"):
-            raise NodeError("connect Points to get them out")
+    def reference(self, inputs) -> dict:
+        """The first linked 3D input (all share one model, so one coordinate frame)."""
+        given = [inputs[t] for t, _label in GEOMETRY if inputs.get(t)]
+        if not given:
+            raise NodeError("connect " + ", ".join(label for _t, label in GEOMETRY[:-1]) + f" or {GEOMETRY[-1][1]}")
+        if not CO.same_model(*given):
+            raise NodeError("the inputs must come from the same model")
+        for t, label in GEOMETRY:
+            if self.outputs[t].is_linked and not inputs.get(t):
+                raise NodeError(f"connect {label} to get them out")
+        return given[0]
+
+    def up_hint(self, inputs, ref: dict) -> np.ndarray:
+        """Model-coordinate "up" for markers facing sideways: the phones' average up with Cameras, else the
+        Viewer's display up."""
+        cams = inputs.get("cameras")
+        if cams:
+            with np.load(Path(cams.get("bake_dir") or "") / cams["file"]) as cz:
+                return -cz["R"][:, :, 1].mean(0)
+        d = CO.display(ref)
+        return np.linalg.solve(d[:3, :3], [0.0, 0.0, 1.0])
 
 
 class SplattingAlignNode(_CoordsNode, bpy.types.Node):
     """Set the model's origin and axes (blue z = up): from an Empty placed in the 3D view, or from ArUco
-    markers. Changes only the coordinates the links carry: instant, nothing rewritten"""
+    markers. Carries any of Cameras, Points and Markers through; changes only the coordinates the links carry:
+    instant, nothing rewritten"""
 
     bl_idname = "SplattingAlignNode"
     bl_label = "Align"
@@ -252,9 +269,9 @@ class SplattingAlignNode(_CoordsNode, bpy.types.Node):
 
     node_type = "align"
     node_version = 1
-    input_tips = {"cameras": "The model's Cameras", "points": "Optional: its Points, aligned the same way",
-                  "markers": "For Markers mode: Detect Markers of these Cameras"}
-    output_tips = {"cameras": "The Cameras in the new coordinates", "points": "The Points in the new coordinates"}
+    input_tips = {"cameras": "Optional: the model's Cameras", "points": "Optional: its Points",
+                  "markers": "Optional: its Markers (Detect Markers); Markers mode aligns on them"}
+    output_tips = {t: f"The {label} in the new coordinates" for t, label in GEOMETRY}
     hashed_props = ("mode", "marker_ids")
 
     mode: bpy.props.EnumProperty(
@@ -276,21 +293,18 @@ class SplattingAlignNode(_CoordsNode, bpy.types.Node):
         return out
 
     def compute(self, inputs, values):
-        self.check(inputs)
-        cams = inputs["cameras"]
-        m = CO.matrix(cams)
+        ref = self.reference(inputs)
+        m = CO.matrix(ref)
         if self.mode == "EMPTY":
             if self.target is None:
                 raise NodeError("pick an Empty, or press Place Empty")
-            new = np.linalg.inv(empty_rigid(self.target)) @ CO.display(cams)
+            new = np.linalg.inv(empty_rigid(self.target)) @ CO.display(ref)
             info = {"origin": f"at {self.target.name}"}
         else:
             if not inputs.get("markers"):
                 raise NodeError("connect Detect Markers' Markers")
             ids, corners = chosen_markers(inputs["markers"], self.marker_ids)
-            with np.load(Path(cams.get("bake_dir") or "") / cams["file"]) as cz:
-                up = -cz["R"][:, :, 1].mean(0)
-            origin, R, off = tag_frame(list(corners), up_hint=up)
+            origin, R, off = tag_frame(list(corners), up_hint=self.up_hint(inputs, ref))
             s = CO.scale_of(m)
             new = np.diag([s, s, s, 1.0]) @ np.linalg.inv(CO.rigid(origin, R))
             info = {"origin": f"marker{'s' if len(ids) > 1 else ''} {', '.join(f'#{int(i)}' for i in ids)}"
@@ -309,8 +323,8 @@ class SplattingAlignNode(_CoordsNode, bpy.types.Node):
 
 
 class SplattingScaleNode(_CoordsNode, bpy.types.Node):
-    """Scale the model to metres: from ArUco markers of a known printed size, or by a factor. Changes only the
-    coordinates the links carry"""
+    """Scale the model to metres: from ArUco markers of a known printed size, or by a factor. Carries any of
+    Cameras, Points and Markers through; changes only the coordinates the links carry"""
 
     bl_idname = "SplattingScaleNode"
     bl_label = "Scale"
@@ -318,9 +332,9 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
 
     node_type = "scale"
     node_version = 1
-    input_tips = {"cameras": "The model's Cameras", "points": "Optional: its Points, scaled the same way",
-                  "markers": "For Markers mode: Detect Markers of these Cameras"}
-    output_tips = {"cameras": "The Cameras, scaled about the origin", "points": "The Points, scaled the same way"}
+    input_tips = {"cameras": "Optional: the model's Cameras", "points": "Optional: its Points",
+                  "markers": "Optional: its Markers (Detect Markers); Markers mode measures them"}
+    output_tips = {t: f"The {label}, scaled about the origin" for t, label in GEOMETRY}
     params_def = (("size_mm", "Marker Size", "float",
                    dict(default=70.0, min=1.0, soft_max=1000.0, precision=1,
                         description="Printed side of the markers in millimetres (the outer black square)")),
@@ -354,9 +368,8 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
                 s.enabled = self.mode == "FACTOR"
 
     def compute(self, inputs, values):
-        self.check(inputs)
-        cams = inputs["cameras"]
-        m = CO.matrix(cams)
+        ref = self.reference(inputs)
+        m = CO.matrix(ref)
         if self.mode == "FACTOR":
             f = float(values["factor"])
             info = {"scale": f"× {f:.4g}"}
@@ -371,7 +384,7 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
                     "sides": f"{mm.min():.1f}–{mm.max():.1f} mm (spread {mm.std():.1f}) over "
                              f"{len(ids)} marker{'s' if len(ids) > 1 else ''}"}
         new = np.diag([f, f, f, 1.0]) @ m
-        return _apply(inputs, new, bool((cams.get("coords") or {}).get("aligned"))), info
+        return _apply(inputs, new, bool((ref.get("coords") or {}).get("aligned"))), info
 
     def draw_settings(self, context, layout):
         layout.prop(self, "mode", expand=True)

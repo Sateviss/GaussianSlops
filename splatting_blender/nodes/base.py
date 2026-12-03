@@ -136,9 +136,20 @@ class SplattingNode:
         return ([(s.identifier, s.bl_idname) for s in self.inputs] != want_in
                 or [(s.identifier, s.bl_idname) for s in self.outputs] != want_out)
 
+    def add_missing_outputs(self):
+        """Outputs the class defines that a saved node lacks are added in their place (links stay), so a node
+        type that gains an output needs no re-adding."""
+        have = {s.identifier for s in self.outputs}
+        for k, (ident, label, link_type, *array) in enumerate(self.outputs_def):
+            if ident not in have:
+                s = self.outputs.new(self.output_idname(link_type, array), label, identifier=ident)
+                s.display_shape = shape_for(s.bl_idname)
+                self.outputs.move(len(self.outputs) - 1, k)
+
     def sync_sockets(self):
         """Socket names and tooltips from the class definition (also run on file load, so saved trees pick
-        up renamed labels and new tooltips)."""
+        up renamed labels and new tooltips, and new outputs)."""
+        self.add_missing_outputs()
         want_in = {i[0]: (i[1], self.input_tips.get(i[0], "")) for i in self.inputs_def}
         want_in.update({p[0]: (p[1], p[3].get("description", "")) for p in self.params_def})
         want_out = {o[0]: (o[1], self.output_tips.get(o[0], "")) for o in self.outputs_def}

@@ -22,6 +22,8 @@ from .core import coords
 
 COLLECTION = "Splatting Viewer"
 MATERIAL = "Splatting Points"
+MARKER_MATERIAL = "Splatting Markers"
+MARKER_RED = (0.9, 0.02, 0.02, 1.0)
 # Viridis-like ramp: low → high.
 _RAMP = np.array([[0.267, 0.005, 0.329], [0.229, 0.322, 0.546], [0.128, 0.567, 0.551], [0.369, 0.789, 0.383],
                   [0.993, 0.906, 0.144]])
@@ -74,9 +76,9 @@ def _replace(name: str, data):
     return obj
 
 
-def _orient(obj, h: dict) -> None:
-    """The object's placement is the Viewer's: parent, deltas and any move, turn or scale made by hand are reset,
-    and it is shown and in the viewer collection."""
+def _orient(obj, h: dict, matrix: np.ndarray | None = None) -> None:
+    """The object's placement is the Viewer's (`matrix`, default the handle's display transform): parent, deltas
+    and any move, turn or scale made by hand are reset, and it is shown and in the viewer collection."""
     obj.parent = None
     obj.delta_location, obj.delta_rotation_euler, obj.delta_scale = (0, 0, 0), (0, 0, 0), (1, 1, 1)
     obj.rotation_mode = "XYZ"
@@ -90,7 +92,78 @@ def _orient(obj, h: dict) -> None:
         col.objects.link(obj)
     from mathutils import Matrix
 
-    obj.matrix_world = Matrix(coords.display(h).tolist())
+    obj.matrix_world = Matrix((coords.display(h) if matrix is None else matrix).tolist())
+
+
+def camera_index(h: dict, label: str | None, index: int) -> int:
+    """Which frame of the Cameras to look through: the one whose image name ends the Viewer's shown item label
+    (Frames linked too), else the Item number."""
+    names = [str(n) for n in load_npz(h)["names"]]
+    if label:
+        for k, n in enumerate(names):
+            if label == n or label.endswith(("/" + n, ": " + n)):
+                return k
+    return max(0, min(index, len(names) - 1))
+
+
+def look_through(name: str, h: dict, k: int):
+    """A Blender camera at frame k of the Cameras with COLMAP's intrinsics (no distortion: Blender cameras have
+    none) and the frame's original image as its background image, which Blender draws in camera view behind the
+    points. Becomes the scene camera; the render size becomes the frame's, so the camera frame has its shape."""
+    z = load_npz(h)
+    fx, _fy, cx, cy, w, hh = (float(v) for v in z["K"][k])
+    obj = bpy.data.objects.get(name)
+    if obj is not None and obj.type != "CAMERA":
+        bpy.data.objects.remove(obj)
+        obj = None
+    if obj is None:
+        obj = bpy.data.objects.new(name, bpy.data.cameras.new(name))
+        _collection().objects.link(obj)
+    cam = obj.data
+    long_side = max(w, hh)
+    cam.type, cam.lens_unit, cam.sensor_fit, cam.sensor_width = "PERSP", "MILLIMETERS", "AUTO", 36.0
+    cam.lens = fx * 36.0 / long_side
+    cam.shift_x, cam.shift_y = (w / 2 - cx) / long_side, (cy - hh / 2) / long_side
+    # COLMAP camera axes (x right, y down, z forward) → Blender's (x right, y up, looking down −z).
+    m = coords.display(h) @ coords.rigid(z["C"][k], z["R"][k] @ np.diag([1.0, -1.0, -1.0]))
+    s = coords.scale_of(m)
+    m[:3, :3] /= s
+    extent = spread(z["C"]) * s
+    cam.clip_start, cam.clip_end = 1e-3 * extent, 100 * extent
+    _orient(obj, h, m)
+    path = Path(h.get("image_root") or "") / str(z["names"][k])
+    img = bpy.data.images.get(name)
+    if img is None:
+        img = bpy.data.images.load(str(path), check_existing=False)
+        img.name = name
+    elif bpy.path.abspath(img.filepath) != str(path):
+        img.filepath = str(path)
+        img.reload()
+    if not cam.background_images:
+        bg = cam.background_images.new()
+        bg.alpha, bg.display_depth, bg.frame_method = 0.8, "BACK", "STRETCH"
+    cam.background_images[0].image = img
+    cam.show_background_images = True
+    scene = bpy.context.scene
+    scene.camera = obj
+    scene.render.resolution_x, scene.render.resolution_y = int(w), int(hh)
+    scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1.0
+    obj["splatting_hash"] = h.get("hash", "")
+    return obj
+
+
+def set_camera_view(on: bool) -> None:
+    """Every 3D viewport into camera view (on), or out of it (off)."""
+    wm = bpy.context.window_manager
+    for win in wm.windows if wm else []:
+        for a in win.screen.areas:
+            if a.type == "VIEW_3D":
+                r3d = a.spaces.active.region_3d
+                if on:
+                    r3d.view_perspective = "CAMERA"
+                elif r3d.view_perspective == "CAMERA":
+                    r3d.view_perspective = "PERSP"
+                a.tag_redraw()
 
 
 def show_cameras(name: str, h: dict, scale: float = 1.0):
@@ -236,52 +309,96 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
     return obj
 
 
+def _red_material():
+    mat = bpy.data.materials.get(MARKER_MATERIAL)
+    if mat is None:
+        mat = bpy.data.materials.new(MARKER_MATERIAL)
+        mat.diffuse_color = MARKER_RED  # Solid shading's material colour
+        mat.use_nodes = True
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = MARKER_RED
+            if "Emission Color" in bsdf.inputs:
+                bsdf.inputs["Emission Color"].default_value = MARKER_RED
+                bsdf.inputs["Emission Strength"].default_value = 1.0
+    return mat
+
+
+def _corner_brackets(c: np.ndarray, arm: float = 0.4, width: float = 0.1) -> list[np.ndarray]:
+    """An L-shaped face at each corner of one marker (corners in order around it), arms along its edges, in units
+    of each edge's length."""
+    out = []
+    for i in range(4):
+        p, nxt, prv = c[i], c[(i + 1) % 4], c[(i - 1) % 4]
+        a, b = nxt - p, prv - p
+        out.append(np.array([p, p + arm * a, p + arm * a + width * b, p + width * (a + b), p + width * a + arm * b,
+                             p + arm * b]))
+    return out
+
+
 def show_markers(name: str, h: dict) -> list:
-    """One quad per triangulated marker (a face with its `marker_id`) and a text label "#id" above each, so the
-    ids to type into Align / Scale can be read off the 3D view."""
+    """Each triangulated marker as red corner brackets (faces carry `marker_id`) and "#id" in red inside them,
+    lying in the marker's plane just in front of its printed face and upright with the print, so the ids to
+    type into Align / Scale can be read off the 3D view. Built in Blender world coordinates (the display
+    transform applied to the files' corners)."""
+    from mathutils import Matrix
+
     z = load_npz(h)
-    ids, corners = z["ids"], z["corners"]
+    ids = z["ids"]
+    disp = coords.display(h)
+    corners = z["corners"].reshape(-1, 3) @ disp[:3, :3].T + disp[:3, 3]
+    corners = corners.reshape(-1, 4, 3)
+    mat = _red_material()
+    polys = [q for c in corners for q in _corner_brackets(c)]
+    verts = np.concatenate(polys) if polys else np.zeros((0, 3))
+    faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 6)
     mesh = bpy.data.meshes.new(name)
-    verts = corners.reshape(-1, 3)
-    faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 4)
     mesh.from_pydata(verts.tolist(), [], faces.tolist())
     a = mesh.attributes.new("marker_id", "INT", "FACE")
-    a.data.foreach_set("value", ids.astype(np.int32))
+    a.data.foreach_set("value", np.repeat(ids.astype(np.int32), 4))
+    mesh.materials.append(mat)
     mesh.update()
     obj = _replace(name, mesh)
-    _orient(obj, h)
+    _orient(obj, h, np.eye(4))
+    obj.color = MARKER_RED
     labels = []
     for i, mid in enumerate(ids):
-        c = corners[i]
-        side = float(np.linalg.norm(c[1] - c[0])) or 1.0
+        c = corners[i]  # TL, TR, BR, BL of the print
+        side = float(np.mean(np.linalg.norm(c - np.roll(c, 1, axis=0), axis=1))) or 1.0
+        x = (c[1] - c[0]) + (c[2] - c[3])
+        x /= np.linalg.norm(x) or 1.0
+        y = (c[0] - c[3]) + (c[1] - c[2])
+        y -= y.dot(x) * x
+        y /= np.linalg.norm(y) or 1.0
+        normal = np.cross(x, y)  # out of the printed face
         lname = f"{name} #{int(mid)}"
         curve = bpy.data.curves.new(lname, "FONT")
         curve.body = f"#{int(mid)}"
-        curve.size = side
+        curve.size = 0.5 * side
         curve.align_x, curve.align_y = "CENTER", "CENTER"
+        curve.materials.append(mat)
         lab = _replace(lname, curve)
-        _orient(lab, h)
-        from mathutils import Matrix
-
-        x = (c[1] - c[0]) / side
-        y = (c[0] - c[3]) / (np.linalg.norm(c[0] - c[3]) or 1.0)
-        zax = np.cross(x, y)
-        local = np.eye(4)
-        local[:3, :3] = np.column_stack([x, y, zax])
-        local[:3, 3] = c.mean(0) + 0.6 * side * zax  # just in front of the printed face
-        lab.matrix_world = Matrix((coords.display(h) @ local).tolist())
+        _orient(lab, h, coords.rigid(c.mean(0) + 0.2 * side * normal, np.column_stack([x, y, normal])))
+        lab.color = MARKER_RED
         labels.append(lab)
     return [obj, *labels]
 
 
-def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False) -> list[str]:
+def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False,
+         look: tuple[str | None, int] | None = None, frustums: bool = True) -> list[str]:
     """Build/refresh the 3D objects of a viewer's links; remove its objects for links that are gone. Returns the
     object names. Every call resets each object's placement and visibility; the data is rebuilt when its inputs
-    or the colour setting change. `colour_by_array`: colour points by the first linked Array measured on them."""
+    or the colour setting change. `colour_by_array`: colour points by the first linked Array measured on them.
+    `look` = (shown item label, Item number): also a camera looking through that frame of the first Cameras.
+    `frustums` off: Cameras get no frustum mesh (only the look-through camera, if any)."""
     cams = next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
     keep = []
+    if look is not None and cams is not None:
+        keep.append(look_through(f"{prefix}: camera", cams, camera_index(cams, *look)).name)
     for name, h in entries:
         if not h.get("ready") or h.get("type") not in ("cameras", "points", "markers"):
+            continue
+        if h["type"] == "cameras" and not frustums:
             continue
         obj_name = f"{prefix}: {name}"
         keep.append(obj_name)

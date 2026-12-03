@@ -663,7 +663,7 @@ if s["Mapper"] == "baked":
             tree.links.new(dm.outputs["markers"], vm.inputs["data"])
             V.refresh(vm)
             mobjs = [o for o in bpy.data.objects if o.name.startswith(f"{vm.name}: ")]
-            check(any(o.type == "MESH" and len(o.data.polygons) == mk["n"] for o in mobjs)
+            check(any(o.type == "MESH" and len(o.data.polygons) == 4 * mk["n"] for o in mobjs)  # 4 corner brackets
                   and sum(o.type == "FONT" for o in mobjs) == mk["n"], f"viewer shows the markers: {[o.name for o in mobjs]}")
 
         # Align on an Empty: Place Empty puts it at the upright guess; its origin becomes (0, 0, 0); moving it re-aligns.

@@ -287,9 +287,14 @@ def refresh(node) -> str:
     """Show the node's current item. Returns its label (or a reason it can't)."""
     OVERLAY["lines"] = []
     entries = sources(node)
-    shown = scene3d.show(node.name, entries, node.colour_by_array)
     its = all_items(entries)
+    look = None
+    if node.look_through:
+        look = (its[max(0, min(node.index, len(its) - 1))][0] if its else None, node.index)
+    shown = scene3d.show(node.name, entries, node.colour_by_array, look, node.show_frustums)
     if not its:
+        if look is not None and (cams := _cameras(entries)):
+            return str(scene3d.load_npz(cams)["names"][scene3d.camera_index(cams, None, node.index)])
         if shown:
             return f"in the 3D viewport: {', '.join(shown)}"
         return "input not baked yet" if any(not h.get("ready") for _n, h in entries) else "nothing to show"
@@ -311,6 +316,18 @@ def refresh(node) -> str:
 
 def _on_index(self, context):
     refresh(self)
+
+
+def _cameras(entries: list[tuple[str, dict]]) -> dict | None:
+    return next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
+
+
+def _on_look_through(self, context):
+    if not self.look_through:
+        scene3d.set_camera_view(False)
+    refresh(self)
+    if self.look_through and _cameras(sources(self)):
+        scene3d.set_camera_view(True)
 
 
 class SplattingViewerNode(SplattingNode, bpy.types.Node):
@@ -336,6 +353,16 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         name="Colour by Array", default=False, update=_on_index,
         description="Colour the points by the first Array linked here that was measured on them (blue = low, "
                     "yellow = high, over its 1st–99th percentile) instead of their own colours")
+    show_frustums: bpy.props.BoolProperty(
+        name="Show Frustums", default=True, update=_on_index,
+        description="Draw a frustum per frame of the linked Cameras (off: none, e.g. on a big scene; Look Through "
+                    "Camera still works)")
+    look_through: bpy.props.BoolProperty(
+        name="Look Through Camera", default=False, update=_on_look_through,
+        description="A Blender camera at the shown frame of the linked Cameras, with COLMAP's focal length and "
+                    "principal point and the original image as its background, made the scene camera, and the "
+                    "3D viewports put into camera view (Numpad 0 goes back to it). Sets the render size to the "
+                    "frame's. Lens distortion is not modelled, so points can be a few pixels off near the edges")
     follow_timeline: bpy.props.BoolProperty(name="Follow Timeline", default=False,
                                             description="Step through the items with the timeline: "
                                                         "item = current frame − scene start frame")
@@ -392,9 +419,20 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
                         box.label(text=f"  … {len(rows) - 8} more")
                 except arrays.ArrayError as e:
                     box.label(text=str(e), icon="ERROR")
+        cams = _cameras(entries)
+        if cams:
+            layout.prop(self, "show_frustums")
+            layout.prop(self, "look_through", icon="OUTLINER_OB_CAMERA")
         if not its:
             if waiting:
                 layout.label(text="nothing to show until the inputs are baked", icon="TIME")
+            if cams and self.look_through:
+                n = int(cams.get("n") or 0)
+                if n > 1:
+                    row = layout.row(align=True)
+                    row.prop(self, "index", slider=False)
+                    row.label(text=f"/ {n - 1}")
+                    layout.prop(self, "follow_timeline")
             return
         if any(kind == "plot" for _l, kind, *_rest in its):
             st = plot_status()
