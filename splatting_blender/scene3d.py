@@ -453,7 +453,24 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
 
 
 def remove_all(prefix: str) -> None:
+    """Remove a Viewer's objects (and their data, images included, once nothing else uses them)."""
     for obj in list(bpy.data.objects):
         if obj.name.startswith(f"{prefix}: ") and "splatting_hash" in obj:
+            data = obj.data
+            if isinstance(data, bpy.types.Camera) and bpy.context.scene and bpy.context.scene.camera == obj:
+                set_camera_view(False)
+            imgs = [bg.image for bg in data.background_images if bg.image] if isinstance(data, bpy.types.Camera) else []
             bpy.data.objects.remove(obj)
+            for d, coll in [(data, None), *((i, bpy.data.images) for i in imgs)]:
+                coll = coll or _data_collection(d)
+                if d is not None and coll is not None and d.users == 0:
+                    coll.remove(d)
+
+
+def _data_collection(data):
+    for t, coll in ((bpy.types.Mesh, bpy.data.meshes), (bpy.types.Curve, bpy.data.curves),
+                    (bpy.types.PointCloud, bpy.data.pointclouds), (bpy.types.Camera, bpy.data.cameras)):
+        if isinstance(data, t):
+            return coll
+    return None
 

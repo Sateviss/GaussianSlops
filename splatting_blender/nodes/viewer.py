@@ -379,6 +379,10 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
                 self.id_data.links.new(f, new)
         super().sync_sockets()
 
+    def free(self):
+        scene3d.remove_all(self.name)  # deleting the Viewer takes its 3D objects with it
+        super().free()
+
     def hashed_settings(self, values):
         return {}
 
@@ -456,8 +460,24 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
 _last_sig: dict = {}
 
 
+_last_viewers: set | None = None
+
+
+def remove_orphans() -> None:
+    """Remove 3D objects of Viewers that no longer exist (deleted before this cleanup ran, or renamed)."""
+    global _last_viewers
+    names = {n.name for t in engine.splatting_trees() for n in t.nodes if n.bl_idname == SplattingViewerNode.bl_idname}
+    if names == _last_viewers:
+        return
+    _last_viewers = names
+    col = bpy.data.collections.get(scene3d.COLLECTION)
+    for prefix in {o.name.split(": ", 1)[0] for o in (col.objects if col else []) if "splatting_hash" in o} - names:
+        scene3d.remove_all(prefix)
+
+
 def refresh_viewers():
     """Called from the timer: re-show a viewer when its inputs changed (e.g. a bake just finished)."""
+    remove_orphans()
     for tree in engine.splatting_trees():
         for n in tree.nodes:
             if n.bl_idname != SplattingViewerNode.bl_idname:
@@ -467,7 +487,9 @@ def refresh_viewers():
             key = n.as_pointer()
             if _last_sig.get(key) != sig:
                 _last_sig[key] = sig
-                if entries and all(h.get("ready") for _n, h in entries):
+                if not any(s.is_linked for s in n.inputs):
+                    scene3d.remove_all(n.name)  # every link removed: nothing to show
+                elif all(h.get("ready") for _n, h in entries):
                     refresh(n)
 
 
