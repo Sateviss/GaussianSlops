@@ -23,11 +23,13 @@ def register():
     bpy.app.handlers.load_post.append(runtime.on_load_post)
     bpy.app.handlers.save_post.append(runtime.on_save_post)
     bpy.app.handlers.frame_change_post.append(nodes.viewer.on_frame_change)
+    nodes.viewer.register_overlay()
     operators.ensure_timer()
 
 
 def unregister():
     engine.JOBS.cancel_all()
+    nodes.viewer.unregister_overlay()
     if bpy.app.timers.is_registered(runtime.tick):
         bpy.app.timers.unregister(runtime.tick)
     for lst, fn in ((bpy.app.handlers.load_post, runtime.on_load_post),

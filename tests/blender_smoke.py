@@ -84,7 +84,7 @@ check(sharp["type"] == "array" and sharp["domain"] == r["Frame Scores"].outputs[
 check((work / "history.jsonl").is_file(), "history.jsonl written")
 
 # Viewer shows a frame in a Blender image.
-from splatting_blender.nodes.viewer import refresh  # noqa: E402
+from splatting_blender.nodes.viewer import OVERLAY as V_OVERLAY, refresh  # noqa: E402
 
 viewer = tree.nodes["Viewer"]
 viewer.index = 3
@@ -92,6 +92,11 @@ viewer.index = 3
 label = refresh(viewer)
 img = bpy.data.images.get("Splatting Viewer")
 check(img is not None and img.size[0] > 0, f"viewer shows {label} ({tuple(img.size) if img else None})")
+viewer.show_attributes = True
+text = " | ".join(V_OVERLAY["lines"])
+check(text.startswith(label) and "time " in text and "video frame" in text, f"video frame attributes: {text}")
+viewer.show_attributes = False
+check(not V_OVERLAY["lines"], "attributes off: no overlay")
 
 # Change a Pick Frames setting: Pick Frames becomes stale with a live count, Frame Scores stays baked.
 fps_socket = tree.nodes["Pick Frames"].inputs["fps"]
@@ -232,6 +237,15 @@ if r[tf2.name].state == "baked":
     check(abs(c_out["exif"]["focal_factor"] - e_in["focal_factor"]) < 1e-3 and c_out["exif"]["width"] == c_out["width"],
           f"rotate + half size keep the focal share: {c_out['exif']}")
     check("(EXIF)" in next(iter(r[ai2.name].info.values())), f"From EXIF: {r[ai2.name].info}")
+    from splatting_blender.nodes import viewer as V0  # noqa: E402
+
+    v_exif = tree.nodes.new("SplattingViewerNode")
+    tree.links.new(ai2.outputs["frames"], v_exif.inputs["data"])
+    v_exif.show_attributes = True
+    V0.refresh(v_exif)
+    text = " | ".join(V0.OVERLAY["lines"])
+    check("EXIF: make samsung" in text and "Intrinsics: model OPENCV" in text and "1500×2000" in text,
+          f"frame attributes overlay: {text}")
 
 # A Viewer with two Arrays draws one plot with both stacked.
 from splatting_blender.nodes import viewer as V  # noqa: E402

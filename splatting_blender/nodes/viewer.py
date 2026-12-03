@@ -33,8 +33,30 @@ def _root(h: dict, c: dict) -> Path:
     return Path(h.get("bake_dir") or "")
 
 
-def items(h: dict | None) -> list[tuple[str, str, object]]:
-    """(label, kind, payload): kind 'file' → path, 'video' → (video path, seconds)."""
+def _fmt(v) -> str:
+    return f"{v:.4g}" if isinstance(v, float) else str(v)
+
+
+def frame_attributes(h: dict, c: dict, k: int) -> list[str]:
+    """Text lines for the Show Frame Attributes overlay: what the Frames link says about frame k of capture c."""
+    names = c.get("names", [])
+    lines = [f"{c['id']}/{names[k]}", f"frame {k + 1} of {len(names)} · {c.get('kind', 'frames')}"
+             f" · {(h.get('space') or {}).get('kind', 'raw')} space"]
+    if c.get("width") and c.get("height"):
+        lines.append(f"size {c['width']}×{c['height']}")
+    times, idx = c.get("times") or [], c.get("indices") or []
+    if k < len(times) and times[k] is not None:
+        lines.append(f"time {times[k]:.3f} s" + (f" · video frame {idx[k]}" if k < len(idx) else ""))
+    for key, title in (("exif", "EXIF"), ("intrinsics", "Intrinsics")):
+        d = c.get(key)
+        if d:
+            lines.append(f"{title}: " + " · ".join(f"{a} {_fmt(v)}" for a, v in d.items()))
+    return lines
+
+
+def items(h: dict | None) -> list[tuple]:
+    """(label, kind, payload, attributes): kind 'file' → path, 'video' → (video path, seconds); attributes = text
+    lines about a frame (None for anything else)."""
     if not h:
         return []
     t = h.get("type")
@@ -42,7 +64,8 @@ def items(h: dict | None) -> list[tuple[str, str, object]]:
     if t == "frames":
         for c in h.get("captures", []):
             d = _root(h, c) / c["dir"]
-            out += [(f"{c['id']}/{n}", "file", d / n) for n in c.get("names", [])]
+            out += [(f"{c['id']}/{n}", "file", d / n, frame_attributes(h, c, k))
+                    for k, n in enumerate(c.get("names", []))]
     elif t == "array":
         out = [(g["id"], "file", _root(h, g) / g["plot"]) for g in h.get("groups", []) if g.get("plot")]
         if not out and h.get("groups"):
@@ -95,11 +118,12 @@ def all_items(entries: list[tuple[str, dict]]) -> list[tuple[str, str, object]]:
         return [("stacked plot of " + ", ".join(n for n, _h in arrs), "plot", arrs)]
     if len(entries) == 1:
         name, h = entries[0]
-        return [(label, kind, [(name, h)] if kind == "plot" else payload) for label, kind, payload in items(h)]
+        return [(label, kind, [(name, h)] if kind == "plot" else payload, *rest)
+                for label, kind, payload, *rest in items(h)]
     out = []
     for name, h in entries:
-        out += [(f"{name}: {label}", kind, [(name, h)] if kind == "plot" else payload)
-                for label, kind, payload in items(h)]
+        out += [(f"{name}: {label}", kind, [(name, h)] if kind == "plot" else payload, *rest)
+                for label, kind, payload, *rest in items(h)]
     return out
 
 
@@ -198,8 +222,68 @@ def plot_status() -> tuple[str, str] | None:
     return None
 
 
+# ---- Show Frame Attributes: text drawn over the Viewer's image in every Image Editor ----------------------
+
+OVERLAY = {"lines": []}
+_overlay_handle = None
+
+
+def _redraw_image_editors() -> None:
+    wm = bpy.context.window_manager
+    for w in wm.windows if wm else []:
+        for a in w.screen.areas:
+            if a.type == "IMAGE_EDITOR":
+                a.tag_redraw()
+
+
+def draw_overlay():
+    """POST_PIXEL draw handler of the Image Editor: the shown frame's attributes, top left, on a dark box."""
+    lines = OVERLAY["lines"]
+    space, region = bpy.context.space_data, bpy.context.region
+    if not lines or space is None or getattr(space, "image", None) is None or space.image.name != IMAGE_NAME:
+        return
+    import blf
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    ui = bpy.context.preferences.system.ui_scale
+    font, size = 0, 12 * ui
+    blf.size(font, size)
+    step, pad = size * 1.45, 8 * ui
+    width = max(blf.dimensions(font, line)[0] for line in lines)
+    x0, top = 10 * ui, region.height - 10 * ui
+    y0 = top - step * len(lines) - pad
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    box = [(x0, y0), (x0 + width + 2 * pad, y0), (x0 + width + 2 * pad, top), (x0, top)]
+    batch = batch_for_shader(shader, "TRIS", {"pos": box}, indices=[(0, 1, 2), (0, 2, 3)])
+    gpu.state.blend_set("ALPHA")
+    shader.uniform_float("color", (0.0, 0.0, 0.0, 0.6))
+    batch.draw(shader)
+    gpu.state.blend_set("NONE")
+    blf.color(font, 1.0, 1.0, 1.0, 1.0)
+    y = top - pad - size
+    for line in lines:
+        blf.position(font, x0 + pad, y, 0)
+        blf.draw(font, line)
+        y -= step
+
+
+def register_overlay():
+    global _overlay_handle
+    if _overlay_handle is None:
+        _overlay_handle = bpy.types.SpaceImageEditor.draw_handler_add(draw_overlay, (), "WINDOW", "POST_PIXEL")
+
+
+def unregister_overlay():
+    global _overlay_handle
+    if _overlay_handle is not None:
+        bpy.types.SpaceImageEditor.draw_handler_remove(_overlay_handle, "WINDOW")
+        _overlay_handle = None
+
+
 def refresh(node) -> str:
     """Show the node's current item. Returns its label (or a reason it can't)."""
+    OVERLAY["lines"] = []
     entries = sources(node)
     shown = scene3d.show(node.name, entries)
     its = all_items(entries)
@@ -207,7 +291,10 @@ def refresh(node) -> str:
         if shown:
             return f"in the 3D viewport: {', '.join(shown)}"
         return "input not baked yet" if any(not h.get("ready") for _n, h in entries) else "nothing to show"
-    label, kind, payload = its[max(0, min(node.index, len(its) - 1))]
+    label, kind, payload, *rest = its[max(0, min(node.index, len(its) - 1))]
+    attrs = rest[0] if rest else None
+    OVERLAY["lines"] = list(attrs) if (node.show_attributes and attrs) else []
+    _redraw_image_editors()
     if kind == "plot":
         try:
             return show_plot(payload) or label
@@ -239,6 +326,10 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
 
     index: bpy.props.IntProperty(name="Item", default=0, min=0, update=_on_index,
                                  description="Which frame or plot to show in the Image Editor")
+    show_attributes: bpy.props.BoolProperty(
+        name="Show Frame Attributes", default=False, update=_on_index,
+        description="Write what the Frames link knows about the shown frame (capture, size, time, EXIF, "
+                    "intrinsics) over the image in the Image Editor")
     follow_timeline: bpy.props.BoolProperty(name="Follow Timeline", default=False,
                                             description="Step through the items with the timeline: "
                                                         "item = current frame − scene start frame")
@@ -296,7 +387,7 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             if waiting:
                 layout.label(text="nothing to show until the inputs are baked", icon="TIME")
             return
-        if any(kind == "plot" for _l, kind, _p in its):
+        if any(kind == "plot" for _l, kind, *_rest in its):
             st = plot_status()
             if st:
                 layout.label(text=st[0], icon=st[1])
@@ -305,6 +396,8 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             row.prop(self, "index", slider=False)
             row.label(text=f"/ {len(its) - 1}")
             layout.prop(self, "follow_timeline")
+        if any(h.get("type") == "frames" for _n, h in entries):
+            layout.prop(self, "show_attributes")
             layout.label(text=its[max(0, min(self.index, len(its) - 1))][0])
         op = layout.operator("splatting.viewer_show", text="Show in Image Editor", icon="IMAGE")
         op.tree, op.node = self.id_data.name, self.name
