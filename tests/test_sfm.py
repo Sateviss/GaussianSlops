@@ -101,11 +101,12 @@ def test_exif_focal_factor_matches_measured():
 def test_exif_summary_and_groups():
     from splatting_worker.nodes.exif import group_key, summary
 
-    a = dict(make="samsung", model="Galaxy S25", width=4000, height=3000, focal_35mm=23.0, focal_mm=5.4)
-    b = dict(a, focal_35mm=69.0, focal_mm=16.0)
+    a = dict(make="samsung", model="Galaxy S25", width=4000, height=3000, focal_35mm=23.0, focal_mm=5.4,
+             focal_factor=0.664)
+    b = dict(a, focal_35mm=69.0, focal_mm=16.0, focal_factor=1.993)
     assert group_key(a) == group_key(b)
     s = summary([a, a, b])
-    assert s["focal_35mm"] == 23.0 and "varies" in s["note"]
+    assert s["focal_35mm"] == 23.0 and s["focal_factor"] == 0.664 and "varies" in s["note"]
     assert "focal_factor" not in summary([dict(make="x", width=10, height=10)])
 
 
@@ -132,3 +133,32 @@ def test_png_is_lossless_and_jpeg_default(tmp_path):
     assert (read_image(tmp_path / "a.png") == img).all()
     assert write_image(tmp_path / "a.jpg", img, {"jpeg_quality": 90})
     assert not (read_image(tmp_path / "a.jpg") == img).all()
+
+
+def test_transform_writes_exact_exif(tmp_path):
+    from PIL import Image
+
+    from splatting_worker.images import read_image, write_image
+    from splatting_worker.nodes.exif import read_exif, transformed_exif
+    from splatting_worker.nodes.frames import transform_image
+
+    src = tmp_path / "photo.jpg"
+    ex = Image.Exif()
+    ex[271], ex[272], ex[274] = "samsung", "Galaxy S25", 6
+    sub = ex.get_ifd(0x8769)
+    sub[37386], sub[41989] = 5.4, 23
+    Image.fromarray(np.zeros((300, 400, 3), np.uint8)).save(src, quality=95, exif=ex.tobytes())
+    f_px = read_exif(src)["focal_factor"] * 400  # 23 mm eq. on 400×300
+    s = dict(crop_left=0.1, rotate="CW90", scale=0.5)
+    for ext in (".jpg", ".png"):
+        img = read_image(src)
+        out = transform_image(img, s)
+        dst = tmp_path / f"out{ext}"
+        assert write_image(dst, out, {}, exif=transformed_exif(src, (400, 300), (out.shape[1], out.shape[0]), 0.5))
+        e = read_exif(dst)
+        assert (e["width"], e["height"]) == (out.shape[1], out.shape[0]) == (150, 180)
+        assert e["make"] == "samsung" and e["focal_mm"] == pytest.approx(5.4)
+        # Exact through the crop (focal-plane resolution), unlike the whole-number 35 mm tag.
+        assert e["focal_factor"] * 180 == pytest.approx(f_px * 0.5, rel=1e-4)
+        with Image.open(dst) as im:
+            assert im.getexif().get(274) == 1  # pixels are upright as stored

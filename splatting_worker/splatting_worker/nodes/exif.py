@@ -13,18 +13,32 @@ from pathlib import Path
 from ..runtime import Job, node
 
 DIAG_35MM = math.hypot(36, 24)
+EXIF_IFD = 0x8769
+FOCAL_PLANE_UNIT_MM = {2: 25.4, 3: 10.0, 4: 1.0, 5: 0.001}  # FocalPlaneResolutionUnit → mm
 _VIDEO_TAGS = {"make": ("com.android.manufacturer", "com.apple.quicktime.make", "make"),
                "model": ("com.android.model", "com.apple.quicktime.model", "model")}
 
 
+def focal_px(tags: dict, width: int, height: int) -> float | None:
+    """Focal length in pixels from EXIF: FocalLength (mm) × FocalPlaneXResolution when the file has them (exact;
+    Transform Frames writes them), else the 35 mm equivalent (a whole number, diagonal convention)."""
+    mm, res, unit = tags.get(37386), tags.get(41486), tags.get(41488, 2)
+    if mm and res and unit in FOCAL_PLANE_UNIT_MM:
+        return float(mm) / FOCAL_PLANE_UNIT_MM[unit] * float(res)
+    if tags.get(41989):
+        return float(tags[41989]) / DIAG_35MM * math.hypot(width, height)
+    return None
+
+
 def read_exif(path) -> dict:
-    """make, model, focal_mm, focal_35mm and the stored pixel size (EXIF orientation ignored, as COLMAP does)."""
-    from PIL import ExifTags, Image
+    """make, model, focal_mm, focal_35mm, focal_factor and the stored pixel size (EXIF orientation ignored, as
+    COLMAP does)."""
+    from PIL import Image
 
     with Image.open(path) as im:
         size = im.size
         exif = im.getexif()
-        tags = dict(exif) | dict(exif.get_ifd(ExifTags.IFD.Exif))
+        tags = dict(exif) | dict(exif.get_ifd(EXIF_IFD))
     out = dict(width=size[0], height=size[1])
     for key, tag in (("make", 271), ("model", 272)):
         if tags.get(tag):
@@ -33,7 +47,37 @@ def read_exif(path) -> dict:
         out["focal_mm"] = round(float(tags[37386]), 3)
     if tags.get(41989):
         out["focal_35mm"] = float(tags[41989])
+    f = focal_px(tags, *size)
+    if f:
+        out["focal_factor"] = f / max(size)
     return out
+
+
+def transformed_exif(src, before: tuple, after: tuple, scale: float) -> bytes | None:
+    """The source photo's EXIF for a cropped / rotated / scaled copy: pixels upright as stored (Orientation 1),
+    the new size, and the focal kept exact (focal-plane resolution from FocalLength) plus the rounded 35 mm
+    equivalent. No thumbnail (it would show the uncropped photo). None when the source has no EXIF."""
+    from PIL import Image
+
+    with Image.open(src) as im:
+        ex = im.getexif()
+    if not len(ex):
+        return None
+    sub = ex.get_ifd(EXIF_IFD)
+    f = focal_px(dict(ex) | dict(sub), *before)
+    ex[274] = 1
+    if 256 in ex:
+        ex[256], ex[257] = after
+    sub[40962], sub[40963] = after
+    for tag in (41486, 41487, 41488):
+        sub.pop(tag, None)
+    if f:
+        fn = f * scale
+        sub[41989] = max(1, round(fn * DIAG_35MM / math.hypot(*after)))
+        if sub.get(37386):
+            sub[41486] = sub[41487] = fn / (float(sub[37386]) / 10.0)  # pixels per cm
+            sub[41488] = 3
+    return ex.tobytes()
 
 
 def focal_factor(focal_35mm: float, width: int, height: int) -> float:
@@ -55,13 +99,15 @@ def summary(entries: list[dict]) -> dict:
     out = {k: e0[k] for k in ("make", "model", "width", "height") if k in e0}
     f35 = sorted(e["focal_35mm"] for e in entries if e.get("focal_35mm"))
     fmm = sorted(e["focal_mm"] for e in entries if e.get("focal_mm"))
+    ff = sorted(round(e["focal_factor"], 6) for e in entries if e.get("focal_factor"))
     if fmm:
         out["focal_mm"] = max(set(fmm), key=fmm.count)
     if f35:
         out["focal_35mm"] = max(set(f35), key=f35.count)
-        out["focal_factor"] = round(focal_factor(out["focal_35mm"], e0["width"], e0["height"]), 6)
-        if len(set(f35)) > 1:
-            out["note"] = f"focal varies {f35[0]:g}–{f35[-1]:g} mm eq. (zoom or several lenses)"
+    if ff:
+        out["focal_factor"] = max(set(ff), key=ff.count)
+        if ff[-1] > ff[0] * 1.01:
+            out["note"] = f"focal varies {ff[0]:.3f}–{ff[-1]:.3f} × long side (zoom or several lenses)"
     return out
 
 

@@ -227,7 +227,7 @@ class SplattingTransformFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
     bl_icon = "ORIENTATION_GIMBAL"
 
     node_type = "transform_frames"
-    node_version = 2  # 2: pixels as stored (EXIF orientation ignored)
+    node_version = 3  # 2: pixels as stored (EXIF orientation ignored); 3: photos keep their EXIF, updated
     inputs_def = (("frames", "Frames", "frames", False),)
     input_tips = {"frames": "The frames to transform: Pick Frames, Media photos or Combine Frames"}
     _crop = dict(default=0.0, min=0.0, max=0.45, subtype="FACTOR", precision=3)

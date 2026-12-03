@@ -237,6 +237,15 @@ if r[tf2.name].state == "baked":
     check(abs(c_out["exif"]["focal_factor"] - e_in["focal_factor"]) < 1e-3 and c_out["exif"]["width"] == c_out["width"],
           f"rotate + half size keep the focal share: {c_out['exif']}")
     check("(EXIF)" in next(iter(r[ai2.name].info.values())), f"From EXIF: {r[ai2.name].info}")
+    # Detect EXIF after Transform Frames reads the EXIF Transform wrote into its files: same focal share.
+    de2 = tree.nodes.new("SplattingDetectExifNode")
+    tree.links.new(tf2.outputs["frames"], de2.inputs["frames"])
+    engine.bake(tree, de2.name)
+    runtime.run_until_idle(timeout=300)
+    r2 = engine.results(tree)[de2.name]
+    e_after = r2.outputs["frames"]["captures"][0].get("exif", {}) if r2.state == "baked" else {}
+    check(abs(e_after.get("focal_factor", 0) - e_in["focal_factor"]) < 1e-3 and e_after.get("width") == 1500,
+          f"EXIF read back after Transform: {r2.state} {r2.error} {e_after}")
     from splatting_blender.nodes import viewer as V0  # noqa: E402
 
     v_exif = tree.nodes.new("SplattingViewerNode")

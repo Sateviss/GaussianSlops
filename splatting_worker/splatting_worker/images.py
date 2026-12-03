@@ -24,8 +24,19 @@ def frame_ext(settings: dict) -> str:
     return ".png" if settings.get("image_format") == "PNG" else ".jpg"
 
 
-def write_image(path, img: np.ndarray, settings: dict) -> bool:
-    """Write a frame in the node's Format: JPEG at its quality, or lossless PNG (COLMAP 4.2.1 can't read WebP)."""
-    if str(path).lower().endswith(".png"):
+def write_image(path, img: np.ndarray, settings: dict, exif: bytes | None = None) -> bool:
+    """Write a frame in the node's Format: JPEG at its quality, or lossless PNG (COLMAP 4.2.1 can't read WebP).
+    With `exif` (raw EXIF bytes) Pillow writes it, since OpenCV writes no EXIF."""
+    png = str(path).lower().endswith(".png")
+    if exif is not None:
+        from PIL import Image
+
+        rgb = Image.fromarray(np.ascontiguousarray(img[..., ::-1]) if img.ndim == 3 else img)
+        if png:
+            rgb.save(path, format="PNG", compress_level=3, exif=exif)
+        else:
+            rgb.save(path, format="JPEG", quality=int(settings.get("jpeg_quality", 95)), exif=exif)
+        return True
+    if png:
         return cv2.imwrite(str(path), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
     return cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, int(settings.get("jpeg_quality", 95))])

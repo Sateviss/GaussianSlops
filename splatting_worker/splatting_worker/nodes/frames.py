@@ -12,6 +12,7 @@ import numpy as np
 
 from ..images import frame_ext, read_image, write_image
 from ..runtime import Job, JobError, node
+from .exif import transformed_exif
 
 
 def _decoder_threads(job: Job) -> None:
@@ -216,9 +217,14 @@ def transform_frames(job: Job) -> dict:
                 img = read_image(src / name_in)
                 if img is None:
                     raise JobError(f"can't read {src / name_in}")
+                before = img.shape[1], img.shape[0]
                 img = transform_image(img, s)
+                exif = None
+                if c.get("kind") != "video":  # photos keep their EXIF, updated (frames from video have none)
+                    exif = transformed_exif(src / name_in, before, (img.shape[1], img.shape[0]),
+                                            float(s.get("scale", 1.0)))
                 tmp = dst.with_name(dst.stem + ".part" + ext)
-                if not write_image(tmp, img, s):
+                if not write_image(tmp, img, s, exif=exif):
                     raise JobError(f"could not write {tmp}")
                 os.replace(tmp, dst)
                 size = img.shape[1], img.shape[0]
