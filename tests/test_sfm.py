@@ -162,3 +162,41 @@ def test_transform_writes_exact_exif(tmp_path):
         assert e["focal_factor"] * 180 == pytest.approx(f_px * 0.5, rel=1e-4)
         with Image.open(dst) as im:
             assert im.getexif().get(274) == 1  # pixels are upright as stored
+
+
+@pytest.mark.parametrize("s, size, want", [
+    (dict(mode="LONG_SIDE", long_side=1920), (4000, 3000), (1920, 1440)),
+    (dict(mode="LONG_SIDE", long_side=1920), (1080, 1920), (1080, 1920)),
+    (dict(mode="LONG_SIDE", long_side=4000, no_enlarge=True), (1080, 1920), (1080, 1920)),
+    (dict(mode="LONG_SIDE", long_side=3840, no_enlarge=False), (1080, 1920), (2160, 3840)),
+    # Size, crop to fill, orientation matched: a landscape photo to a portrait target turns the target.
+    (dict(mode="SIZE", width=1080, height=1920), (4000, 3000), (1920, 1080)),
+    (dict(mode="SIZE", width=1080, height=1920, match_orientation=False), (4000, 3000), (1080, 1920)),
+    (dict(mode="SIZE", width=1080, height=1920, crop=False), (3000, 4000), (1080, 1440)),
+    # Smaller than the target and no enlarging: cropped to the target where it is larger.
+    (dict(mode="SIZE", width=1000, height=1000), (1080, 800), (1000, 800)),
+])
+def test_resize_geometry(s, size, want):
+    from core.frames import resize_geometry
+    from splatting_worker.nodes.frames import resize_geometry as worker_geometry, resize_image
+
+    plan = resize_geometry(*size, s)
+    assert plan == worker_geometry(*size, s)
+    assert plan[2][2:] == want
+    small = tuple(max(1, v // 20) for v in size)  # the image path, on a 1/20 size copy
+    k = s.get("long_side") and dict(s, long_side=max(small) * s["long_side"] // max(size))
+    sm = k or dict(s, width=s["width"] // 20, height=s["height"] // 20)
+    img, scale = resize_image(np.zeros((small[1], small[0], 3), np.uint8), sm)
+    assert img.shape[1::-1] == resize_geometry(*small, sm)[2][2:]
+
+
+def test_point_measures():
+    from splatting_worker.nodes.points import outside_box, triangulation_angles
+
+    # Two rays 90° apart, then one point seen once (no angle).
+    rays = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], float)
+    assert triangulation_angles(rays, np.array([2, 1])) == pytest.approx([90.0, 0.0])
+    centres = np.random.default_rng(0).uniform(0, 1, (1000, 3))
+    centres[0] = 1000  # one far-away camera doesn't stretch the box
+    d = outside_box(np.array([[0.5, 0.5, 0.5], [3.0, 0.5, 0.5]]), centres)
+    assert d[0] == 0 and d[1] == pytest.approx(2.0, abs=0.05)

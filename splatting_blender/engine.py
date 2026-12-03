@@ -293,6 +293,8 @@ def _jsonable(v, folder: Path):
         return [_jsonable(x, folder) for x in v]
     if arrays.is_array(v):
         return arrays.to_files(v, folder)
+    if isinstance(v, dict):  # handles carrying an Array (Filter Points' kept-point mask)
+        return {k: arrays.to_files(x, folder) if arrays.is_array(x) else x for k, x in v.items()}
     return v
 
 

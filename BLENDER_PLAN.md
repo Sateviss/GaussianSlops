@@ -269,6 +269,7 @@ objects/data-blocks. "Ref" = function(s) in the notebooks to port.
 | Pick Frames | B | Video Frames + Selection (bool Array, optional) → Frames (raw) | one frame per 1/N s (slider, default 5 fps) among the selected frames. **Per Interval**: any selected frame within each interval, the one nearest its middle (static scenes: a blurry frame is replaced by a sharp neighbour); **Even Steps**: only the frame at each step, steps whose frame isn't selected are left out (4D shots). The blur test is the Selection, built from nodes: Sharpness ≥ blur ratio (0.6) × **Rolling Median** (31 frames) of Sharpness (Rolling Statistic → Math Multiply → Compare). The pick runs in Blender, so the node shows "N of M frames" live while stale; **Bake** decodes the video once more and writes only those frames (the worker gets the picked indices as its job plan, §3). **Format**: JPEG (quality slider) or lossless PNG, see Frame files below. Ref: `sample_frames`, `write_frames` |
 | Combine Frames | L | Frames (any number) → Frames | joins Pick Frames outputs and Media photos (and other Combines); each capture stays its own capture and camera; duplicate capture ids or mixed spaces are errors |
 | Transform Frames | B | Frames → Frames | crop (share of each side), flip X/Y, rotate in quarter turns, scale (≤ 1), in that order; writes the frames (JPEG or PNG, same names with the format's extension) per capture, sizes shown before baking. A start focal the frames carry (EXIF, attached intrinsics) follows the new geometry, and photos keep their EXIF in the written files (Pillow): Orientation 1, the new size, no thumbnail, the focal exact as FocalLength + focal-plane resolution and rounded as the 35 mm equivalent, so Detect EXIF works before or after it. Pixels as stored: the EXIF orientation tag is ignored, as COLMAP does (the worker's `read_image`). Raw frames only, and before anything that measures them (intrinsics, features). No arbitrary angles: the black corners would give SIFT false edges. Downscaling for COLMAP alone isn't needed (Features' max image size) |
+| Resize Frames | B | Frames → Frames | one size for every frame (photos are often far larger than video frames). **Long Side** (px, aspect kept) or **Size** W × H: **Crop to Fill** scales to cover and cuts the overflow evenly (exactly W × H), off fits inside; **Match Orientation** swaps W and H for frames of the other orientation (a landscape photo isn't cut to a portrait strip); **Do Not Enlarge** caps the scale at 1. Never stretches: pixels stay square, so one focal per capture and the start-focal priors hold. Same Format, EXIF and focal handling as Transform Frames (shared worker loop, `rewrite_frames`); sizes shown before baking |
 | Detect EXIF | B | Frames → Frames (+ EXIF) | optional, a small CPU bake (Pillow in the worker; Blender has no EXIF reader). Reads make, model, focal length (mm and 35 mm equivalent), stored size; splits a photo capture by device + size (one camera each). Video frames aren't opened (frames decoded from video have no EXIF); they get the container's make/model. The focal comes from FocalLength × focal-plane resolution when a file has both (exact), else from the 35 mm equivalent. Ref: `read_exif`, `equiv_35mm` |
 | Attach Intrinsics | L | Frames → Frames (+ intrinsics) | every capture of its input (one node per chain, joined by Combine Frames): focal **From EXIF** (needs Detect EXIF upstream, error otherwise; captures without an EXIF focal, i.e. video, use the slider) or **Static**: camera model (dropdown), focal as factor × long side (slider; a phone's main camera ≈ 0.67, ≈ 0.73 stabilised) or fx/fy, principal point = centre of the actual frame by default; "lock intrinsics" checkbox. Shows the 35 mm equivalent. Without this node COLMAP's own default applies (1.2 × long side) |
 
@@ -279,7 +280,7 @@ Media ─Videos→ Frame Scores ─Video Frames───────────
                                         └───────────────────────────────────↗                       │
       ─Photos───────────────────────────────────────────────────────────────────────────────────────┘
 ```
-**Frame files.** Nodes that write frames (Pick Frames, Transform Frames, later Undistort) have a **Format**: JPEG
+**Frame files.** Nodes that write frames (Pick Frames, Transform Frames, Resize Frames, later Undistort) have a **Format**: JPEG
 (default, quality slider) or **PNG** (lossless, ≈ 5× the size), so frames written by several nodes in a row don't
 stack compression errors. No WebP: COLMAP 4.2.1 can't read it. The format enters the hash only when it isn't JPEG.
 
@@ -324,7 +325,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 
 | Measure | Works on → Arrays | Typical selection | Ref |
 |---|---|---|---|
-| Point metrics | Points with tracks + Cameras → Reprojection error (px), View count, Triangulation angle (°) | error ≤ 2, views ≥ 3, angle ≥ 2 | `point_metrics` |
+| Point metrics (B, pycolmap) | Points with tracks → Reprojection error (px), View count, Triangulation angle (°), Outside cameras (distance outside the 1st–99th percentile box of the camera centres) | error ≤ 2, views ≥ 3, angle ≥ 2, outside ≤ margin | `point_metrics` |
 | Distance to cameras | Points + Cameras → distance outside the camera area (1st–99th percentile box, never min/max) | ≤ margin | prune "crop" in 01 |
 | k-NN distance | Points or Splats → mean distance to k neighbours | ≤ mean + std ratio × std (Statistic node) | `knn_mean_distance` |
 | Mirror ghosts | Points with visibility + Cameras + Planes → share of observers seeing it through a mirror | ≤ share | `through_mirror`, `mirror_ghosts` |
@@ -337,7 +338,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 
 | Filter | In → Out | Notes |
 |---|---|---|
-| Filter Points | Points + Selection (bool Array on those Points) → Points | keeps visibility/tracks of the kept points; new domain |
+| Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Metrics) honour the mask. The Viewer shows the kept points and the removed ones in red (Show Removed Points), and Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
 | Filter Splats | Splats + Selection → Splats | |
 | Select Cameras | Cameras + Selection (or the node's own capture / every N-th / time-range options) → Cameras | |
 

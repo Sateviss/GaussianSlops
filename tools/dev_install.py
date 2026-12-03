@@ -18,6 +18,8 @@ import bpy
 MODULE = "bl_ext.user_default.splatting"
 src = Path(__file__).resolve().parents[1] / "splatting_blender"
 args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+if bpy.app.factory_startup:  # it saves the preferences: factory ones would replace the user's
+    sys.exit("run without --factory-startup: this script saves the Blender preferences")
 
 repo = next((r for r in bpy.context.preferences.extensions.repos if r.module == "user_default"), None)
 if repo is None:

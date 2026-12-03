@@ -256,6 +256,30 @@ if r[tf2.name].state == "baked":
     check("EXIF: make samsung" in text and "Intrinsics: model OPENCV" in text and "1500×2000" in text,
           f"frame attributes overlay: {text}")
 
+# Resize Frames: the 4000×3000 photos to 1080×1920, crop to fill, orientation matched → 1920×1080; the EXIF
+# focal share survives (only the height is cut).
+from splatting_blender.core.frames import resize_geometry  # noqa: E402
+
+rs = tree.nodes.new("SplattingResizeFramesNode")
+rs.mode = "SIZE"
+check(not next(s for s in rs.inputs if s.identifier == "long_side").enabled
+      and next(s for s in rs.inputs if s.identifier == "width").enabled, "Size mode shows Width/Height only")
+tree.links.new(de.outputs["frames"], rs.inputs["frames"])
+next(s for s in rs.inputs if s.identifier == "width").default_value = 1080
+next(s for s in rs.inputs if s.identifier == "height").default_value = 1920
+engine.bake(tree, rs.name)
+runtime.run_until_idle(timeout=600)
+r = engine.results(tree)
+check(r[rs.name].state == "baked", f"Resize Frames baked: {r[rs.name].state} {r[rs.name].error}")
+if r[rs.name].state == "baked":
+    rout = r[rs.name].outputs["frames"]
+    c_in, c_out = r[de.name].outputs["frames"]["captures"][0], rout["captures"][0]
+    got = image_size(Path(rout["bake_dir"]) / c_out["dir"] / c_out["names"][0])
+    want = resize_geometry(c_in["width"], c_in["height"], rs.hashed_settings(r[rs.name].values))[2][2:]
+    check(got == want == (c_out["width"], c_out["height"]) == (1920, 1080), f"resized {got}, predicted {want}")
+    check(abs(c_out["exif"]["focal_factor"] - c_in["exif"]["focal_factor"]) < 1e-3,
+          f"crop to fill keeps the focal share: {c_in['exif']} → {c_out['exif']}")
+
 # A Viewer with two Arrays draws one plot with both stacked.
 from splatting_blender.nodes import viewer as V  # noqa: E402
 
@@ -318,6 +342,58 @@ if s["Mapper"] == "baked":
     label = V.refresh(v3)
     img = bpy.data.images.get("Splatting Viewer")
     check(label == "matches" and img is not None and "matches.png" in img.filepath, f"match plot shown: {label}")
+    # Point Metrics → Compare (error ≤ 1 px) → Filter Points → Viewer: kept points plus the removed ones in red;
+    # Point Metrics again on the filtered points gives the same errors for the kept points.
+    import numpy as np
+
+    pm = tree.nodes.new("SplattingPointMetricsNode")
+    tree.links.new(tree.nodes["Mapper"].outputs["points"], pm.inputs["points"])
+    engine.bake(tree, pm.name)
+    runtime.run_until_idle(timeout=900)
+    r = engine.results(tree)
+    check(r[pm.name].state == "baked", f"Point Metrics baked: {r[pm.name].state} {r[pm.name].error} {r[pm.name].info}")
+    if r[pm.name].state == "baked":
+        err = r[pm.name].outputs["error"]
+        e = A.load(err)[0]
+        ang = A.load(r[pm.name].outputs["angle"])[0]
+        views = A.load(r[pm.name].outputs["views"])[0]
+        check(len(e) == pts["n"] and err["domain"] == pts["hash"] and (views >= 2).all() and (ang >= 0).all()
+              and abs(float(np.mean(e)) - float(np.mean(scene3d.load_npz(pts)["error"]))) < 1e-3,
+              f"metrics on the mapper's points: {r[pm.name].info}")
+        cmp_ = tree.nodes.new("SplattingCompareNode")
+        cmp_.operation = "LESS_EQUAL"
+        tree.links.new(pm.outputs["error"], next(s for s in cmp_.inputs if s.identifier == "a"))
+        next(s for s in cmp_.inputs if s.identifier == "b").default_value = 1.0
+        fp = tree.nodes.new("SplattingFilterPointsNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], fp.inputs["points"])
+        tree.links.new(cmp_.outputs["value"], fp.inputs["selection"])
+        r = engine.results(tree)
+        want = int((e <= 1.0).sum())
+        fout = r[fp.name].outputs.get("points", {})
+        check(r[fp.name].state == "ready" and fout.get("n") == want, f"Filter Points keeps {fout.get('n')} of {len(e)} (want {want}): {r[fp.name].error}")
+        vf = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(fp.outputs["points"], vf.inputs["data"])
+        tree.links.new(pm.outputs["angle"], vf.inputs["data"])
+        vf.colour_by_array = True
+        V.refresh(vf)
+        obj = next((o for o in bpy.data.objects if o.name.startswith(f"{vf.name}: ") and o.type == "POINTCLOUD"), None)
+        removed = obj.data.attributes.get("removed") if obj else None
+        n_removed = sum(v.value for v in removed.data) if removed else 0
+        check(obj is not None and len(obj.data.points) == len(e) and n_removed == len(e) - want
+              and any(a.name.endswith("Triangulation Angle") for a in obj.data.attributes),
+              f"viewer: {len(obj.data.points) if obj else None} points, {n_removed} removed, attributes "
+              f"{[a.name for a in obj.data.attributes] if obj else None}")
+        vf.show_removed = False
+        obj = bpy.data.objects.get(obj.name) if obj else None
+        check(obj is not None and len(obj.data.points) == want, "Show Removed off: only the kept points")
+        pm2 = tree.nodes.new("SplattingPointMetricsNode")
+        tree.links.new(fp.outputs["points"], pm2.inputs["points"])
+        engine.bake(tree, pm2.name)
+        runtime.run_until_idle(timeout=900)
+        r = engine.results(tree)
+        e2 = A.load(r[pm2.name].outputs["error"])[0] if r[pm2.name].state == "baked" else np.zeros(0)
+        check(len(e2) == want and np.allclose(e2, e[e <= 1.0]), f"metrics of the filtered points: {r[pm2.name].state} {r[pm2.name].error}")
+
     # Freeing Features removes its links, never the frames they point to.
     first_frame = Path(frames["bake_dir"]) / frames["captures"][0]["dir"] / frames["captures"][0]["names"][0]
     engine.free(tree, "Features")

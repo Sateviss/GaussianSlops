@@ -8,7 +8,7 @@ import bpy
 import numpy as np
 
 from ..core import arrays
-from ..core.frames import pick, transformed_size
+from ..core.frames import pick, resize_geometry, transformed_size
 from ..engine import NodeError
 from .base import SplattingNode, on_change
 
@@ -288,5 +288,105 @@ class SplattingTransformFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
         row.prop(self, "flip_y", toggle=True)
 
 
+def _resize_mode_changed(self, context):
+    self.sync_sockets()
+    on_change(self, context)
+
+
+class SplattingResizeFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
+    """Bring every frame to one size (photos are often much larger than video frames): a long side, or a width ×
+    height filled with a centre crop or fitted inside. Aspect ratios are kept: pixels stay square"""
+
+    bl_idname = "SplattingResizeFramesNode"
+    bl_label = "Resize Frames"
+    bl_icon = "FULLSCREEN_EXIT"
+
+    node_type = "resize_frames"
+    node_version = 1
+    inputs_def = (("frames", "Frames", "frames", False),)
+    input_tips = {"frames": "The frames to resize: Pick Frames, Media photos, Transform Frames or Combine Frames"}
+    params_def = (
+        ("long_side", "Long Side", "int",
+         dict(default=1920, min=64, max=16384, subtype="PIXEL",
+              description="Long Side mode: the long side of every frame in pixels (aspect ratio kept)")),
+        ("width", "Width", "int",
+         dict(default=1920, min=64, max=16384, subtype="PIXEL", description="Size mode: width of the frames")),
+        ("height", "Height", "int",
+         dict(default=1080, min=64, max=16384, subtype="PIXEL", description="Size mode: height of the frames")),
+        ("jpeg_quality", "JPEG Quality", "int",
+         dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
+    )
+    outputs_def = (("frames", "Frames", "frames"),)
+    output_tips = {"frames": "The resized frames, one folder per capture, same captures and frame names (extension "
+                             "of the Format). A start focal (EXIF, intrinsics) follows the new geometry. Available "
+                             "once baked"}
+    required_inputs = ("frames",)
+
+    mode: bpy.props.EnumProperty(
+        name="Mode", default="LONG_SIDE", update=_resize_mode_changed, description="How the target size is given",
+        items=[("LONG_SIDE", "Long Side", "Scale every frame so its long side has Long Side pixels"),
+               ("SIZE", "Size", "Bring every frame to Width × Height")])
+    crop: bpy.props.BoolProperty(
+        name="Crop to Fill", default=True, update=on_change,
+        description="Size mode: scale to cover Width × Height and cut the overflow off evenly on both sides, so "
+                    "every frame is exactly that size. Off: scale to fit inside, nothing cut off (one side may be "
+                    "shorter)")
+    match_orientation: bpy.props.BoolProperty(
+        name="Match Orientation", default=True, update=on_change,
+        description="Size mode: swap Width and Height for frames whose orientation (portrait / landscape) differs, "
+                    "so a landscape photo isn't cropped to a portrait strip")
+    no_enlarge: bpy.props.BoolProperty(
+        name="Do Not Enlarge", default=True, update=on_change,
+        description="Never scale a frame up: smaller frames keep their size (cropped to the target with Crop to "
+                    "Fill)")
+
+    def hashed_settings(self, values):
+        s = super().hashed_settings(values)
+        s.update(mode=self.mode, no_enlarge=self.no_enlarge)
+        if self.mode == "LONG_SIDE":
+            s.pop("width", None), s.pop("height", None)
+        else:
+            s.pop("long_side", None)
+            s.update(crop=self.crop, match_orientation=self.match_orientation)
+        return s
+
+    def sync_sockets(self):
+        super().sync_sockets()
+        for sock in self.inputs:
+            want = {"long_side": self.mode == "LONG_SIDE", "width": self.mode == "SIZE",
+                    "height": self.mode == "SIZE"}.get(sock.identifier)
+            if want is not None and sock.enabled != want:
+                sock.enabled = want
+
+    def convert_inputs(self, inputs):
+        h = inputs["frames"]
+        if (h.get("space") or {}).get("kind", "raw") != "raw":
+            raise NodeError("resize raw frames, before Undistort")
+        if h.get("ready") and not h.get("captures"):
+            raise NodeError("the connected Frames are empty")
+        return inputs
+
+    def preview(self, inputs, values):
+        s = self.hashed_settings(values)
+        info = {}
+        for c in inputs["frames"]["captures"]:
+            n = len(c.get("names", []))
+            if c.get("width") and c.get("height"):
+                _k, _sw, (_x, _y, w, h) = resize_geometry(c["width"], c["height"], s)
+                info[c["id"]] = f"{n} frames, {c['width']}×{c['height']} → {w}×{h}"
+            else:
+                info[c["id"]] = f"{n} frames"
+        return info
+
+    def draw_settings(self, context, layout):
+        self.draw_format(layout)
+        layout.prop(self, "mode", expand=True)
+        if self.mode == "SIZE":
+            row = layout.row(align=True)
+            row.prop(self, "crop", toggle=True)
+            row.prop(self, "match_orientation", toggle=True)
+        layout.prop(self, "no_enlarge")
+
+
 CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingCombineFramesNode,
-           SplattingTransformFramesNode]
+           SplattingTransformFramesNode, SplattingResizeFramesNode]

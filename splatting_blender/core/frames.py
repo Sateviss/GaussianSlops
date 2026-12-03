@@ -75,3 +75,23 @@ def transformed_size(w: int, h: int, s: dict) -> tuple[int, int]:
         w2, h2 = h2, w2
     k = s["scale"]
     return (max(1, round(w2 * k)), max(1, round(h2 * k))) if k != 1 else (w2, h2)
+
+
+def resize_geometry(w: int, h: int, s: dict) -> tuple[float, tuple[int, int], tuple[int, int, int, int]]:
+    """Resize Frames' plan for a w×h frame: (scale, size after scaling, centred crop box x, y, width, height).
+    LONG_SIDE scales the long side to `long_side`; SIZE fits `width`×`height` (turned to the frame's orientation
+    with `match_orientation`), covering it and cropping the overflow with `crop`, else fitting inside.
+    `no_enlarge` caps the scale at 1. The worker computes the same (its `resize_geometry`)."""
+    if s.get("mode", "LONG_SIDE") == "LONG_SIDE":
+        k = s["long_side"] / max(w, h)
+        tw = th = None
+    else:
+        tw, th = s["width"], s["height"]
+        if s.get("match_orientation", True) and (h > w) != (th > tw) and h != w and th != tw:
+            tw, th = th, tw
+        k = max(tw / w, th / h) if s.get("crop", True) else min(tw / w, th / h)
+    if s.get("no_enlarge", True):
+        k = min(k, 1.0)
+    sw, sh = max(1, round(w * k)), max(1, round(h * k))
+    ow, oh = (min(sw, tw), min(sh, th)) if tw and s.get("crop", True) else (sw, sh)
+    return k, (sw, sh), ((sw - ow) // 2, (sh - oh) // 2, ow, oh)

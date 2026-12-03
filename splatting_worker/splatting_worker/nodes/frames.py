@@ -1,4 +1,4 @@
-"""Frame Scores, Pick Frames and Transform Frames (BLENDER_PLAN.md §7, Input & frames).
+"""Frame Scores, Pick Frames, Transform Frames and Resize Frames (BLENDER_PLAN.md §7, Input & frames).
 
 Ported from notebooks/01_video_to_sparse.py: `score_frames`, `write_frames` (Pick Frames' bake).
 """
@@ -187,11 +187,38 @@ def refocus(c: dict, before: tuple, after: tuple, scale: float) -> None:
                          focal_35mm=round(f_px * float(np.hypot(36, 24)) / float(np.hypot(*after)), 1))
 
 
-@node("transform_frames")
-def transform_frames(job: Job) -> dict:
-    """Crop / flip / rotate / scale every frame of every capture and write them with the same names (extension of
-    the Format). A start focal the frames carry (EXIF, attached intrinsics) follows the new geometry.
-    Frames already written by an interrupted bake are kept (written under a temporary name, then renamed)."""
+def resize_geometry(w: int, h: int, s: dict) -> tuple[float, tuple[int, int], tuple[int, int, int, int]]:
+    """Resize Frames' plan for a w×h frame: (scale, size after scaling, centred crop box x, y, width, height).
+    Same as the add-on's `resize_geometry` (core/frames.py)."""
+    if s.get("mode", "LONG_SIDE") == "LONG_SIDE":
+        k = s["long_side"] / max(w, h)
+        tw = th = None
+    else:
+        tw, th = s["width"], s["height"]
+        if s.get("match_orientation", True) and (h > w) != (th > tw) and h != w and th != tw:
+            tw, th = th, tw
+        k = max(tw / w, th / h) if s.get("crop", True) else min(tw / w, th / h)
+    if s.get("no_enlarge", True):
+        k = min(k, 1.0)
+    sw, sh = max(1, round(w * k)), max(1, round(h * k))
+    ow, oh = (min(sw, tw), min(sh, th)) if tw and s.get("crop", True) else (sw, sh)
+    return k, (sw, sh), ((sw - ow) // 2, (sh - oh) // 2, ow, oh)
+
+
+def resize_image(img: np.ndarray, s: dict) -> tuple[np.ndarray, float]:
+    """The resized (and centre-cropped) frame and its scale."""
+    h, w = img.shape[:2]
+    k, (sw, sh), (x0, y0, ow, oh) = resize_geometry(w, h, s)
+    if (sw, sh) != (w, h):
+        img = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    return np.ascontiguousarray(img[y0:y0 + oh, x0:x0 + ow]), k
+
+
+def rewrite_frames(job: Job, fn, message: str) -> dict:
+    """Write every frame of every capture through `fn(img) -> (img, scale)` with the same names (extension of the
+    Format). A start focal the frames carry (EXIF, attached intrinsics) follows the new geometry; photos keep their
+    EXIF, updated. Frames already written by an interrupted bake are kept (written under a temporary name, then
+    renamed)."""
     from concurrent.futures import ThreadPoolExecutor
     import os
 
@@ -199,7 +226,7 @@ def transform_frames(job: Job) -> dict:
     h = job.input("frames")
     root = Path(h.get("bake_dir") or "")
     caps = h.get("captures", [])
-    job.progress.set(total=sum(len(c.get("names", [])) for c in caps) or 1, message="transforming frames")
+    job.progress.set(total=sum(len(c.get("names", [])) for c in caps) or 1, message=message)
     out, info = [], {}
     for c in caps:
         src = root / c["dir"]  # absolute dirs (photos, Combine Frames) stay absolute
@@ -218,11 +245,10 @@ def transform_frames(job: Job) -> dict:
                 if img is None:
                     raise JobError(f"can't read {src / name_in}")
                 before = img.shape[1], img.shape[0]
-                img = transform_image(img, s)
+                img, k = fn(img)
                 exif = None
                 if c.get("kind") != "video":  # photos keep their EXIF, updated (frames from video have none)
-                    exif = transformed_exif(src / name_in, before, (img.shape[1], img.shape[0]),
-                                            float(s.get("scale", 1.0)))
+                    exif = transformed_exif(src / name_in, before, (img.shape[1], img.shape[0]), k)
                 tmp = dst.with_name(dst.stem + ".part" + ext)
                 if not write_image(tmp, img, s, exif=exif):
                     raise JobError(f"could not write {tmp}")
@@ -243,8 +269,23 @@ def transform_frames(job: Job) -> dict:
         first = read_image(src / c["names"][0]) if c.get("names") else None
         new = {**c, "dir": rel_dir, "names": names, "width": size[0], "height": size[1]}
         if first is not None:
-            refocus(new, (first.shape[1], first.shape[0]), size, float(s.get("scale", 1.0)))
+            refocus(new, (first.shape[1], first.shape[0]), size, fn(first)[1])
         out.append(new)
-        info[c["id"]] = f"{len(names)} frames · {size[0]}×{size[1]}"
-        print(f"{c['id']}: {len(names)} frames → {size[0]}×{size[1]}", flush=True)
+        sizes_all = sorted(set(sizes))
+        mixed = f" (and {len(sizes_all) - 1} other sizes)" if len(sizes_all) > 1 else ""
+        info[c["id"]] = f"{len(names)} frames · {size[0]}×{size[1]}{mixed}"
+        print(f"{c['id']}: {len(names)} frames → {size[0]}×{size[1]}{mixed}", flush=True)
     return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)
+
+
+@node("transform_frames")
+def transform_frames(job: Job) -> dict:
+    """Crop / flip / rotate / scale every frame of every capture."""
+    k = float(job.settings.get("scale", 1.0))
+    return rewrite_frames(job, lambda img: (transform_image(img, job.settings), k), "transforming frames")
+
+
+@node("resize_frames")
+def resize_frames(job: Job) -> dict:
+    """Bring every frame to one size: long side, or a width × height filled (centre crop) or fitted."""
+    return rewrite_frames(job, lambda img: resize_image(img, job.settings), "resizing frames")
