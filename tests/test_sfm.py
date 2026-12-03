@@ -202,3 +202,19 @@ def test_point_measures():
     centres[0] = 1000  # one far-away camera doesn't stretch the box
     d = outside_box(np.array([[0.5, 0.5, 0.5], [3.0, 0.5, 0.5]]), centres)
     assert d[0] == 0 and d[1] == pytest.approx(2.0, abs=0.05)
+
+
+def test_camera_jumps():
+    from core.sfm import camera_jumps, capture_groups
+
+    n = 200
+    names = [f"dev/vid/{k:06d}.jpg" for k in range(n)] + ["dev/vid_b/000000.jpg", "dev/photos/a.jpg"]
+    groups = capture_groups(names)
+    assert groups == [("dev/vid", 0, n), ("dev/vid_b", n, n + 1), ("dev/photos", n + 1, n + 2)]
+    c = np.zeros((n + 2, 3))
+    c[:n, 0] = np.linspace(0, 10, n)  # a straight walk, scene size 10
+    c[100] = [5.0, 3.0, 0.0]  # one frame 3 units off the path
+    c[n + 1] = [30.0, 0.0, 0.0]  # a photo far outside the camera box
+    j = camera_jumps(c, groups, {"dev/vid", "dev/vid_b"}, window=5)
+    assert j[100] == pytest.approx(0.3, abs=0.03) and np.delete(j[:n], 100).max() < 0.05
+    assert j[n] == 0 and j[n + 1] > 1.5

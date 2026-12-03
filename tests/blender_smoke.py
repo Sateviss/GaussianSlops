@@ -577,6 +577,22 @@ if s["Mapper"] == "baked":
         o2 = A.load(r[dc2.name].outputs["outside"])[0] if r[dc2.name].state == "ready" else np.zeros(0)
         check(len(o2) == want and np.allclose(o2, out[e <= 1.0]), f"distance of the filtered points: {r[dc2.name].error}")
 
+        # Find Lost Cameras: Jump per capture group, Points Seen from the tracks (filtered Points count kept ones).
+        fl = tree.nodes.new("SplattingFindLostCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], fl.inputs["cameras"])
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], fl.inputs["points"])
+        r = engine.results(tree)
+        ok = r[fl.name].state == "ready"
+        jump = A.load(r[fl.name].outputs["jump"]) if ok else []
+        seen = A.load(r[fl.name].outputs["seen"]) if ok else []
+        check(ok and sum(len(a) for a in jump) == cams["n"] and r[fl.name].outputs["jump"]["domain"] == cams["hash"]
+              and sum(int(a.sum()) for a in seen) == int(views.sum()) and float(np.median(np.concatenate(jump))) < 0.1,
+              f"lost cameras: {r[fl.name].state} {r[fl.name].error} {r[fl.name].info}")
+        tree.links.new(fp.outputs["points"], fl.inputs["points"])
+        r = engine.results(tree)
+        seen2 = A.load(r[fl.name].outputs["seen"]) if r[fl.name].state == "ready" else []
+        check(sum(int(a.sum()) for a in seen2) == int(views[e <= 1.0].sum()), f"points seen of the filtered points: {r[fl.name].error}")
+
     # Freeing Features removes its links, never the frames they point to.
     first_frame = Path(frames["bake_dir"]) / frames["captures"][0]["dir"] / frames["captures"][0]["names"][0]
     engine.free(tree, "Features")

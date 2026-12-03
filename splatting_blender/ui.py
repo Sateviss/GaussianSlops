@@ -138,6 +138,7 @@ MENU = [
     ("Sparse Reconstruction", "SplattingSparseMenu", ["SplattingDetectExifNode", "SplattingAttachIntrinsicsNode", "SplattingFeaturesNode",
                                                       "SplattingMatchNode", "SplattingGlobalMapperNode",
                                                       "SplattingIncrementalMapperNode"]),
+    ("Cameras", "SplattingCamerasMenu", ["SplattingFindLostCamerasNode"]),
     ("Points", "SplattingPointsMenu", ["SplattingPointAttributesNode", "SplattingDistanceToCamerasNode",
                                        "SplattingFilterPointsNode",
                                        "SplattingSetPointColourNode"]),

@@ -41,3 +41,43 @@ def outside_box(xyz: np.ndarray, centres: np.ndarray, lo: float = 1.0, hi: float
     global mapper land far away)."""
     b0, b1 = np.percentile(centres, [lo, hi], axis=0)
     return np.linalg.norm(np.maximum(np.maximum(b0 - xyz, xyz - b1), 0), axis=1)
+
+
+def capture_groups(names) -> list[tuple[str, int, int]]:
+    """(capture id, start, end) of each capture's run of frames in name-sorted camera names `<capture>/<frame>`
+    (sorted names keep a capture's frames together)."""
+    out = []
+    for k, name in enumerate(names):
+        cap = str(name).rsplit("/", 1)[0]
+        if out and out[-1][0] == cap:
+            out[-1] = (cap, out[-1][1], k + 1)
+        else:
+            out.append((cap, k, k + 1))
+    return out
+
+
+def scene_size(centres: np.ndarray) -> float:
+    """Largest side of the camera centres' 1st–99th percentile box (a few far-off frames don't count)."""
+    if len(centres) < 2:
+        return 1.0
+    lo, hi = np.percentile(centres, [1, 99], axis=0)
+    return float((hi - lo).max()) or 1.0
+
+
+def camera_jumps(centres: np.ndarray, groups: list[tuple[str, int, int]], ordered: set[str],
+                 window: int = 10) -> np.ndarray:
+    """Per camera, as a share of the scene size: in an ordered capture (video), the distance from the median
+    centre of the `window` frames on each side; elsewhere (photos) the distance outside the 1st–99th percentile
+    box of all centres (notebook 01 §6c)."""
+    size = scene_size(centres)
+    jump = np.zeros(len(centres))
+    for cap, a, b in groups:
+        c = centres[a:b]
+        if cap not in ordered:
+            jump[a:b] = outside_box(c, centres) / size
+            continue
+        for j in range(len(c)):
+            nb = np.r_[max(0, j - window):j, j + 1:min(len(c), j + window + 1)]
+            if len(nb):
+                jump[a + j] = np.linalg.norm(c[j] - np.median(c[nb], axis=0)) / size
+    return jump

@@ -321,7 +321,7 @@ Use separate chains when captures need different settings (e.g. a different fps)
 | Node | Kind | In → Out | Notes |
 |---|---|---|---|
 | Select cameras | L | Cameras → Cameras | by capture, every N-th, time range, list, held-out, invert. Replaces "captures" in training and the PatchMatch subset |
-| Find lost cameras | Li | Cameras (+ Points) → Jump + Points seen (Arrays on Cameras) | jump from neighbouring frames, points per frame; percentile-based (§9); Compare → selection for Register images. Ref: lost-cams cell in 01 §6c |
+| Find Lost Cameras | Li | Cameras (+ Points with tracks) → Jump + Points Seen (Arrays on the Cameras, one group per capture) | Jump = share of the scene size (largest side of the 1st–99th percentile camera box, §9): video frames from the median centre of ±N neighbouring frames (Neighbours, default 10), photos outside the box. Points Seen = observations in the points' tracks (filtered Points: kept points only). Jump alone also rises where the walk speeds up or turns (sample scene: 80 of 1295 frames > 0.1, most seeing thousands of points), so a lost-frame Selection combines both: Jump > 0.1 and Points Seen < 200 → Register images. Ref: lost-cams cell in 01 §6c |
 | Register images | B | Database + Cameras + Points + selection → Cameras + Points | PnP into a fixed model (`image_registrator`). Replaces 01 §6c's custom `IncrementalMapper` loop; no global retriangulation/BA (that OOM-killed at 19 GB on 7000 frames) |
 | Triangulate | B | Database + Cameras → Points | poses fixed (`point_triangulator`; pycolmap `triangulate_points`). Also after pose-refined training |
 | Edit cameras | L, O | Cameras (+ Points, Frames) → Cameras | manual pose corrections over the frame, per-frame refine; see §15 |
@@ -349,7 +349,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 | Inside shapes | Points or Splats + Shapes → inside (bool) | not inside | `inside_cutouts` |
 | Isolation | Splats → isolation score (k = 10/20/30) | ≤ std ratio (2.0) | `isolation_scores` |
 | Splat attributes | Splats → Opacity, Scale | opacity ≥ 0.05 | 03 §6 |
-| Find lost cameras | Cameras (+ Points) → Jump, Points seen | jump ≤ max, points ≥ min | 01 §6c |
+| Find Lost Cameras | Cameras (+ Points) → Jump, Points Seen | lost: jump > 0.1 and points seen < 200 | 01 §6c |
 | Frame Scores | Videos → Sharpness | Sharpness ≥ 0.6 × Rolling Median (31) → Pick Frames' Selection | `sample_frames` |
 
 | Filter | In → Out | Notes |
