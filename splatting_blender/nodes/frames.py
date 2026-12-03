@@ -8,7 +8,7 @@ import bpy
 import numpy as np
 
 from ..core import arrays
-from ..core.frames import pick
+from ..core.frames import pick, transformed_size
 from ..engine import NodeError
 from .base import SplattingNode, on_change
 
@@ -181,4 +181,77 @@ class SplattingCombineFramesNode(SplattingNode, bpy.types.Node):
         return {"frames": dict(type="frames", space=spaces[0], captures=caps)}, info
 
 
-CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingCombineFramesNode]
+ROTATIONS = [("NONE", "None", "Keep the orientation"), ("CW90", "90° Clockwise", "Turn a quarter clockwise"),
+             ("180", "180°", "Turn upside down"), ("CCW90", "90° Counter-clockwise", "Turn a quarter counter-clockwise")]
+
+
+class SplattingTransformFramesNode(SplattingNode, bpy.types.Node):
+    """Crop, flip, rotate in quarter turns and scale every frame, and write the results as JPEGs. Use it before
+    anything measures the frames (intrinsics, features): those depend on the image geometry"""
+
+    bl_idname = "SplattingTransformFramesNode"
+    bl_label = "Transform Frames"
+    bl_icon = "ORIENTATION_GIMBAL"
+
+    node_type = "transform_frames"
+    node_version = 2  # 2: pixels as stored (EXIF orientation ignored)
+    inputs_def = (("frames", "Frames", "frames", False),)
+    input_tips = {"frames": "The frames to transform: Pick Frames, Media photos or Combine Frames"}
+    _crop = dict(default=0.0, min=0.0, max=0.45, subtype="FACTOR", precision=3)
+    params_def = (
+        ("crop_left", "Crop Left", "float", dict(_crop, description="Share of the width cut off on the left")),
+        ("crop_right", "Crop Right", "float", dict(_crop, description="Share of the width cut off on the right")),
+        ("crop_top", "Crop Top", "float", dict(_crop, description="Share of the height cut off at the top")),
+        ("crop_bottom", "Crop Bottom", "float",
+         dict(_crop, description="Share of the height cut off at the bottom")),
+        ("scale", "Scale", "float",
+         dict(default=1.0, min=0.05, max=1.0, subtype="FACTOR",
+              description="Size factor after cropping (1 = keep). Features' max image size already limits what "
+                          "COLMAP reads, so scale down only to save disk space or time")),
+        ("jpeg_quality", "JPEG Quality", "int",
+         dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
+    )
+    outputs_def = (("frames", "Frames", "frames"),)
+    output_tips = {"frames": "The transformed frames as JPEGs, one folder per capture, same captures and frame "
+                             "names (extension .jpg). Available once baked"}
+    required_inputs = ("frames",)
+    hashed_props = ("rotate", "flip_x", "flip_y")
+
+    rotate: bpy.props.EnumProperty(name="Rotate", items=ROTATIONS, default="NONE", update=on_change,
+                                   description="Turn every frame by quarter turns (after cropping and flipping)")
+    flip_x: bpy.props.BoolProperty(name="Flip X", default=False, update=on_change,
+                                   description="Mirror left to right (after cropping)")
+    flip_y: bpy.props.BoolProperty(name="Flip Y", default=False, update=on_change,
+                                   description="Mirror top to bottom (after cropping)")
+
+    def convert_inputs(self, inputs):
+        h = inputs["frames"]
+        if (h.get("space") or {}).get("kind", "raw") != "raw":
+            raise NodeError("transform raw frames, before Undistort")
+        if not h.get("captures"):
+            raise NodeError("the connected Frames are empty")
+        return inputs
+
+    def preview(self, inputs, values):
+        s = self.hashed_settings(values)
+        if s["crop_left"] + s["crop_right"] >= 0.9 or s["crop_top"] + s["crop_bottom"] >= 0.9:
+            raise NodeError("the crop leaves less than 10 % of the frame")
+        info = {}
+        for c in inputs["frames"]["captures"]:
+            n = len(c.get("names", []))
+            if c.get("width") and c.get("height"):
+                w, h = transformed_size(c["width"], c["height"], s)
+                info[c["id"]] = f"{n} frames, {c['width']}×{c['height']} → {w}×{h}"
+            else:
+                info[c["id"]] = f"{n} frames"
+        return info
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "rotate", text="")
+        row = layout.row(align=True)
+        row.prop(self, "flip_x", toggle=True)
+        row.prop(self, "flip_y", toggle=True)
+
+
+CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingCombineFramesNode,
+           SplattingTransformFramesNode]

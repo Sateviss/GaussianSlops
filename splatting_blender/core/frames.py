@@ -64,3 +64,14 @@ def sample_sharpest(times, scores, keep_fps: float, blur_ratio: float, window: i
 def sample_uniform(times, keep_fps: float, start: float = 0.0, end: float = 0.0):
     """Even time steps (4D shots): for every 1/keep_fps tick the frame at it, blur ignored."""
     return pick(times, keep_fps, None, start, end, even=True)
+
+
+def transformed_size(w: int, h: int, s: dict) -> tuple[int, int]:
+    """Size of a w×h frame after Transform Frames' settings `s` (crop, then flip, rotate, scale). The worker
+    computes the same (its `transform_image`)."""
+    w2 = w - round(w * s["crop_left"]) - round(w * s["crop_right"])
+    h2 = h - round(h * s["crop_top"]) - round(h * s["crop_bottom"])
+    if s["rotate"] in ("CW90", "CCW90"):
+        w2, h2 = h2, w2
+    k = s["scale"]
+    return (max(1, round(w2 * k)), max(1, round(h2 * k))) if k != 1 else (w2, h2)

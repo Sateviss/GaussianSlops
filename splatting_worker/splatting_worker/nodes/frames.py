@@ -1,4 +1,4 @@
-"""Frame Scores and Pick Frames (BLENDER_PLAN.md §7, Input & frames).
+"""Frame Scores, Pick Frames and Transform Frames (BLENDER_PLAN.md §7, Input & frames).
 
 Ported from notebooks/01_video_to_sparse.py: `score_frames`, `write_frames` (Pick Frames' bake).
 """
@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from ..images import read_image
 from ..runtime import Job, JobError, node
 
 
@@ -145,4 +146,80 @@ def pick_frames(job: Job) -> dict:
                     "width": size[0], "height": size[1]})
         picked = job.plan.get("info", {}).get(c["id"]) or f"{len(names)} frames"
         info[c["id"]] = f"{picked} · {size[0]}×{size[1]}"
+    return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)
+
+
+_ROTATE = {"CW90": cv2.ROTATE_90_CLOCKWISE, "180": cv2.ROTATE_180, "CCW90": cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def transform_image(img: np.ndarray, s: dict) -> np.ndarray:
+    """Crop (shares of each side), flip, rotate in quarter turns, then scale. Same sizes as the add-on's
+    `transformed_size`."""
+    h, w = img.shape[:2]
+    x0, x1 = round(w * s.get("crop_left", 0.0)), w - round(w * s.get("crop_right", 0.0))
+    y0, y1 = round(h * s.get("crop_top", 0.0)), h - round(h * s.get("crop_bottom", 0.0))
+    img = img[y0:y1, x0:x1]
+    fx, fy = bool(s.get("flip_x")), bool(s.get("flip_y"))
+    if fx or fy:
+        img = cv2.flip(img, -1 if fx and fy else 1 if fx else 0)
+    if s.get("rotate", "NONE") in _ROTATE:
+        img = cv2.rotate(img, _ROTATE[s["rotate"]])
+    k = float(s.get("scale", 1.0))
+    if k != 1.0:
+        h, w = img.shape[:2]
+        img = cv2.resize(img, (max(1, round(w * k)), max(1, round(h * k))),
+                         interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    return np.ascontiguousarray(img)
+
+
+@node("transform_frames")
+def transform_frames(job: Job) -> dict:
+    """Crop / flip / rotate / scale every frame of every capture and write JPEGs with the same names (.jpg).
+    Frames already written by an interrupted bake are kept (written under a temporary name, then renamed)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
+    s, quality = job.settings, int(job.settings.get("jpeg_quality", 95))
+    h = job.input("frames")
+    root = Path(h.get("bake_dir") or "")
+    caps = h.get("captures", [])
+    job.progress.set(total=sum(len(c.get("names", [])) for c in caps) or 1, message="transforming frames")
+    out, info = [], {}
+    for c in caps:
+        src = root / c["dir"]  # absolute dirs (photos, Combine Frames) stay absolute
+        rel_dir = f"images/{c['id']}"
+        d = job.out_dir / rel_dir
+        d.mkdir(parents=True, exist_ok=True)
+        names = [Path(n).with_suffix(".jpg").name for n in c.get("names", [])]
+        if len(set(n.lower() for n in names)) != len(names):
+            raise JobError(f"{c['id']}: two frames differ only by extension, so their .jpg names collide")
+
+        def one(pair):
+            name_in, name_out = pair
+            dst = d / name_out
+            if not dst.is_file():
+                img = read_image(src / name_in)
+                if img is None:
+                    raise JobError(f"can't read {src / name_in}")
+                img = transform_image(img, s)
+                tmp = dst.with_name(dst.stem + ".part.jpg")
+                if not cv2.imwrite(str(tmp), img, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+                    raise JobError(f"could not write {tmp}")
+                os.replace(tmp, dst)
+                size = img.shape[1], img.shape[0]
+            else:
+                size = None
+            job.progress.advance(1)
+            return size
+
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            sizes = [x for x in pool.map(one, zip(c.get("names", []), names)) if x]
+        if sizes:
+            size = sizes[0]
+        else:  # everything was already written: read one back
+            img = read_image(d / names[0]) if names else None
+            size = (img.shape[1], img.shape[0]) if img is not None else (0, 0)
+        out.append({**c, "dir": rel_dir, "names": names, "width": size[0], "height": size[1]})
+        info[c["id"]] = f"{len(names)} frames · {size[0]}×{size[1]}"
+        print(f"{c['id']}: {len(names)} frames → {size[0]}×{size[1]}", flush=True)
     return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)

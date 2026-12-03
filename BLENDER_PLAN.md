@@ -185,8 +185,8 @@ they describe, tied to it by the domain's identity.
   the same domain. Their sockets are drawn as diamond-with-dot (number or Array), Array sockets as diamonds,
   as Geometry Nodes draws fields. A single-number setting (Pick Frames' fps) refuses an Array with an error on
   the node.
-- **Consumers**: Pick Frames (Selection), Filter nodes (Selection = a bool Array), the Viewer (summary per group, the
-  worker's plot if there is one; Points coloured by an Array through the point-display modifier, §8).
+- **Consumers**: Pick Frames (Selection), Filter nodes (Selection = a bool Array), the Viewer (summary per group and
+  a plot; several Arrays stack as panels of one plot; Points coloured by an Array through the point-display modifier, §8).
 - **Measures**: nodes that compute an expensive per-element number output it as an Array (Frame Scores:
   Sharpness; Point metrics: reprojection error, view count, triangulation angle; Multi-view votes: Agree and
   See-past; Isolation; …). Cheap per-element measures can be Array outputs of the data node itself (Splats:
@@ -268,6 +268,7 @@ objects/data-blocks. "Ref" = function(s) in the notebooks to port.
 | Frame Scores | B | Videos (any number of Media) → **Video Frames** + **Sharpness** (Array) | decode each video once: every frame's time, and its sharpness (variance of the Laplacian on a half-size grey copy) as an Array on Video Frames; no pixels kept; a sharpness plot per video. Ref: `score_frames` |
 | Pick Frames | B | Video Frames + Selection (bool Array, optional) → Frames (raw) | one frame per 1/N s (slider, default 5 fps) among the selected frames. **Per Interval**: any selected frame within each interval, the one nearest its middle (static scenes: a blurry frame is replaced by a sharp neighbour); **Even Steps**: only the frame at each step, steps whose frame isn't selected are left out (4D shots). The blur test is the Selection, built from nodes: Sharpness ≥ blur ratio (0.6) × **Rolling Median** (31 frames) of Sharpness (Rolling Statistic → Math Multiply → Compare). The pick runs in Blender, so the node shows "N of M frames" live while stale; **Bake** decodes the video once more and writes only those frames as JPEGs (the worker gets the picked indices as its job plan, §3). Ref: `sample_frames`, `write_frames` |
 | Combine Frames | L | Frames (any number) → Frames | joins Pick Frames outputs and Media photos (and other Combines); each capture stays its own capture and camera; duplicate capture ids or mixed spaces are errors |
+| Transform Frames | B | Frames → Frames | crop (share of each side), flip X/Y, rotate in quarter turns, scale (≤ 1), in that order; writes JPEGs with the frame names (.jpg) per capture, sizes shown before baking. Pixels as stored: the EXIF orientation tag is ignored, as COLMAP does (the worker's `read_image`). Raw frames only, and before anything that measures them (intrinsics, features). No arbitrary angles: the black corners would give SIFT false edges. Downscaling for COLMAP alone isn't needed (Features' max image size) |
 | Detect EXIF | Li | Frames → Frames (+ EXIF) | optional. Reads make, model, focal length (mm and 35 mm equivalent), resolution; groups a photo capture by device + resolution (one camera each). Video frames carry the container's make/model at most, no focal. Ref: `read_exif`, `equiv_35mm` |
 | Attach Intrinsics | L | Frames → Frames (+ intrinsics) | per capture (list on the node, or "all"): mode **From EXIF** (needs Detect EXIF upstream, error otherwise) or **Static**: camera model (dropdown), focal as factor × long side (slider; a phone's main camera ≈ 0.67, ≈ 0.73 stabilised) or fx/fy, principal point = centre of the actual frame by default; "lock intrinsics" checkbox. Shows the 35 mm equivalent. Without this node COLMAP's own default applies (1.2 × long side) |
 
@@ -366,8 +367,10 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 - **Values and math**: Value, Integer, Boolean; Math, Clamp, Map Range, Compare, Boolean Math, Switch, Float to
   Integer, on numbers or per element on Arrays (§5 Arrays); Rolling Statistic on Arrays. A linked number hashes
   like the same typed number.
-- **Viewer**: shows whatever is plugged in; Arrays as a summary per group (count, min / median / max, or the
-  share of true) plus the measuring worker's plot. Cameras → frustums (sized from 1st–99th percentile of the camera
+- **Viewer**: shows whatever is plugged in, any number of links; Arrays as a summary per group (count, min / median /
+  max, or the share of true) plus a plot: matplotlib in the worker's Python, run in the background and cached per
+  set of arrays, one panel per array and group stacked in link order (numbers as a line, true/false as a green/red
+  strip); a single Array with the measuring worker's own plot shows that one. Cameras → frustums (sized from 1st–99th percentile of the camera
   spread); Points → PointCloud object (Import PLY / geometry nodes); Splats → Blender 5.3 native splats
   (import from PLY; no export in 5.3); Frames / Depth maps / Masks → Image Editor with a frame slider.
 - **Frame** and **Reroute** (Blender's own layout nodes, Add → Layout): the evaluation follows reroutes and ignores

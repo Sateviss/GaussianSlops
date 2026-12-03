@@ -170,6 +170,53 @@ tree.links.remove(bad_link)
 tree.update()
 check(states(tree)["Pick Frames"] == "baked", "back to 5 fps / 0.6: bake reused")
 
+# Transform Frames on all captures (video frames + photos): written sizes are the predicted ones.
+from splatting_blender.core.frames import transformed_size  # noqa: E402
+
+
+def image_size(path):
+    img = bpy.data.images.load(str(path), check_existing=False)
+    size = tuple(img.size)
+    bpy.data.images.remove(img)
+    return size
+
+
+tf = tree.nodes.new("SplattingTransformFramesNode")
+tree.links.new(tree.nodes["Combine Frames"].outputs["frames"], tf.inputs["frames"])
+tf.rotate = "CW90"
+tf.flip_x = True
+tf.inputs["crop_left"].default_value = 0.1
+tf.inputs["scale"].default_value = 0.5
+check(states(tree)[tf.name] == "missing", f"Transform Frames waits for a bake: {states(tree)[tf.name]}")
+engine.bake(tree, tf.name)
+runtime.run_until_idle(timeout=900)
+r = engine.results(tree)
+check(r[tf.name].state == "baked", f"Transform Frames baked: {r[tf.name].state} {r[tf.name].error}")
+if r[tf.name].state == "baked":
+    tout = r[tf.name].outputs["frames"]
+    s_tf = tf.hashed_settings(r[tf.name].values)
+    for src_c, out_c in zip(r["Combine Frames"].outputs["frames"]["captures"], tout["captures"]):
+        src = image_size(Path(src_c["dir"]) / src_c["names"][0])
+        got = image_size(Path(tout["bake_dir"]) / out_c["dir"] / out_c["names"][0])
+        # Pixels as stored, EXIF orientation ignored (as COLMAP and Blender's loader read them).
+        check(got == transformed_size(*src, s_tf) == (out_c["width"], out_c["height"]),
+              f"{out_c['id']}: {src} → {got}, {len(out_c['names'])} of {len(src_c['names'])} frames")
+
+# A Viewer with two Arrays draws one plot with both stacked.
+from splatting_blender.nodes import viewer as V  # noqa: E402
+
+v2 = tree.nodes.new("SplattingViewerNode")
+tree.links.new(tree.nodes["Frame Scores"].outputs["sharpness"], v2.inputs["data"])
+tree.links.new(tree.nodes["Sharp Enough"].outputs["value"], v2.inputs["data"])
+its = V.all_items(V.sources(v2))
+check(len(its) == 1 and its[0][1] == "plot" and len(its[0][2]) == 2, f"two Arrays → one stacked plot: {its[:1]}")
+V.refresh(v2)
+t0 = time.time()
+while V.poll_plots() and time.time() - t0 < 60:
+    time.sleep(0.2)
+img = bpy.data.images.get("Splatting Viewer")
+check(img is not None and "plot_" in img.filepath and img.size[1] > 300, f"stacked plot shown: {tuple(img.size) if img else None}")
+
 # Cancel a running bake: partial folder stays, state is not baked.
 fps_socket.default_value = 3.0
 engine.bake(tree, "Pick Frames")

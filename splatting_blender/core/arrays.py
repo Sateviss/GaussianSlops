@@ -104,17 +104,42 @@ def elementwise(fn, args: list) -> tuple[object, dict | None]:
     return out, tpl
 
 
-def summary(h: dict) -> list[str]:
-    """One line per group: count, min / median / max (or the share of true values)."""
-    lines = []
+def describe(h: dict) -> str:
+    """'yes/no array, 2 groups, 8510 values'."""
+    kind = {"bool": "yes/no", "int": "integer", "float": "number"}.get(h.get("dtype"), h.get("dtype") or "")
+    k, n = len(h.get("groups", [])), sum(int(g.get("n", 0)) for g in h.get("groups", []))
+    return f"{kind} array, {k} group{'s' if k != 1 else ''}, {n} value{'s' if n != 1 else ''}"
+
+
+def summary_rows(h: dict) -> list[tuple[str, str]]:
+    """(group id, stats) per group: count, min / median / max (or the share of true values)."""
+    rows = []
     for g, a in zip(h["groups"], load(h)):
         if len(a) == 0:
-            lines.append(f"{g['id']}: empty")
+            rows.append((g["id"], "empty"))
         elif a.dtype == np.bool_:
-            lines.append(f"{g['id']}: {int(a.sum())} of {len(a)} true")
+            rows.append((g["id"], f"{int(a.sum())} of {len(a)} true ({a.mean():.0%})"))
         else:
-            lines.append(f"{g['id']}: {len(a)} values, {a.min():.4g} / {np.median(a):.4g} / {a.max():.4g}")
-    return lines
+            rows.append((g["id"], f"{len(a)} values, {a.min():.4g} / {np.median(a):.4g} / {a.max():.4g}"))
+    return rows
+
+
+def summary(h: dict) -> list[str]:
+    return [f"{i}: {s}" for i, s in summary_rows(h)]
+
+
+def plot_spec(entries: list[tuple[str, dict]], folder: Path, out_png: Path) -> dict:
+    """The spec for `python -m splatting_worker --plot` (the worker's plots.py): one panel per group of each
+    (name, array handle), stacked in order. In-memory values are written to `folder` first; paths are absolute."""
+    panels = []
+    for name, h in entries:
+        fh = to_files(h, folder)
+        root = Path(fh.get("bake_dir") or "")
+        for g in fh["groups"]:
+            title = f"{name} · {g['id']}" if name else g["id"]
+            panels.append(dict(title=title, dtype=h.get("dtype", "float"), file=str(root / g["file"]),
+                               key=g.get("key", "values")))
+    return dict(out=str(out_png), panels=panels)
 
 
 def to_files(h: dict, folder: Path) -> dict:

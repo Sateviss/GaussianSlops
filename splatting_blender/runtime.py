@@ -7,7 +7,7 @@ import bpy
 from . import engine
 from . import prefs as P
 
-_last = dict(gen=-1, rev=-1)
+_last = dict(gen=-1, rev=-1, plots=False)
 
 
 def redraw():
@@ -23,10 +23,14 @@ def redraw():
 def step() -> bool:
     """One tick; returns True when something changed. Headless tests call this in a loop."""
     from .nodes.base import refresh_colors
-    from .nodes.viewer import refresh_viewers
+    from .nodes.viewer import poll_plots, refresh_viewers
 
     engine.JOBS.max_cpu_jobs = max(1, int(getattr(P.prefs(), "max_cpu_jobs", 2)))
     changed = engine.JOBS.tick()
+    plotting = poll_plots()
+    if plotting != _last["plots"]:  # a plot started or finished: redraw the node's status
+        _last["plots"] = plotting
+        changed = True
     if changed or engine.generation() != _last["gen"] or engine.JOBS.revision != _last["rev"]:
         refresh_colors()
         refresh_viewers()
@@ -43,7 +47,7 @@ def tick():
         import traceback
 
         traceback.print_exc()
-    return 0.25 if engine.JOBS.busy else 1.0
+    return 0.25 if engine.JOBS.busy or _last["plots"] else 1.0
 
 
 def run_until_idle(timeout: float = 3600.0, poll: float = 0.25) -> None:

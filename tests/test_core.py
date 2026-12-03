@@ -14,10 +14,12 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 # The add-on package imports bpy at the top; its `core` sub-package doesn't, so import it directly.
 sys.path.insert(0, str(REPO / "splatting_blender"))
+# The worker package (not the repo folder of the same name, which would import as an empty namespace package).
+sys.path.insert(0, str(REPO / "splatting_worker"))
 
 from core import arrays  # noqa: E402
 from core.bakes import BakeStore  # noqa: E402
-from core.frames import sample_sharpest, sample_uniform  # noqa: E402
+from core.frames import sample_sharpest, sample_uniform, transformed_size  # noqa: E402
 from core.hashing import node_hash, stable_hash  # noqa: E402
 from core.jobs import JobManager  # noqa: E402
 from core.media import MediaError, scan  # noqa: E402
@@ -79,7 +81,54 @@ def test_arrays_elementwise_and_domains(tmp_path):
         arrays.elementwise(lambda x, y: x + y, [made, dict(made, domain="d2")])
     written = arrays.to_files(dict(made, hash="m1"), tmp_path / "inputs")
     assert "values" not in written and [a.tolist() for a in arrays.load(dict(written, hash="m1x"))] == [[2, 4, 6], [8, 10]]
-    assert arrays.summary(arrays.make("d", [{"id": "a"}], [np.array([True, False, True])])) == ["a: 2 of 3 true"]
+    assert arrays.summary(arrays.make("d", [{"id": "a"}], [np.array([True, False, True])])) == ["a: 2 of 3 true (67%)"]
+
+
+def test_array_plot(tmp_path):
+    from splatting_worker.__main__ import main as worker_main
+
+    flags = np.ones(8000, bool)
+    flags[::97] = False
+    nums = np.linspace(0.0, 1.0, 7)
+    nums[3] = np.nan
+    yes = arrays.make("d", [{"id": "a"}], [flags])
+    assert arrays.describe(yes) == "yes/no array, 1 group, 8000 values"
+    two = arrays.make("d", [{"id": "a"}, {"id": "b"}], [nums, np.array([], float)])
+    for i, entries in enumerate([[("", yes)], [("Ratio", dict(two, hash="h2")), ("Sharp", dict(yes, hash="h3"))]]):
+        out = tmp_path / f"p{i}.png"
+        spec = arrays.plot_spec([(n, dict(h, hash=h.get("hash", f"h{i}"))) for n, h in entries],
+                                tmp_path / "values", out)
+        assert len(spec["panels"]) == sum(len(h["groups"]) for _n, h in entries)
+        (tmp_path / f"p{i}.json").write_text(json.dumps(spec))
+        assert worker_main(["--plot", str(tmp_path / f"p{i}.json")]) == 0
+        assert out.read_bytes()[1:4] == b"PNG"
+
+
+def test_transform_frames():
+    from splatting_worker.nodes.frames import transform_image
+
+    img = np.zeros((1920, 1080, 3), np.uint8)  # portrait phone frame
+    img[0, 0] = 255  # top-left pixel marks the orientation
+    base = dict(crop_left=0.0, crop_right=0.0, crop_top=0.0, crop_bottom=0.0, scale=1.0, rotate="NONE")
+    cases = [base, dict(base, rotate="CW90"), dict(base, crop_left=0.1, crop_bottom=0.25, scale=0.5),
+             dict(base, rotate="CCW90", scale=0.333, crop_top=0.07, flip_x=True)]
+    for s in cases:
+        out = transform_image(img, s)
+        assert (out.shape[1], out.shape[0]) == transformed_size(1080, 1920, s)
+    assert transform_image(img, dict(base, rotate="CW90"))[0, -1].max() == 255  # top-left → top-right
+    assert transform_image(img, dict(base, flip_x=True))[0, -1].max() == 255
+
+
+def test_read_image_keeps_stored_orientation(tmp_path):
+    """A photo stored landscape with EXIF "turn 90°" (orientation 6) reads as stored, like COLMAP reads it."""
+    from PIL import Image
+    from splatting_worker.images import read_image
+
+    im = Image.new("RGB", (400, 300))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    im.save(tmp_path / "p.jpg", exif=exif)
+    assert read_image(tmp_path / "p.jpg").shape[:2] == (300, 400)
 
 
 def test_scan_folder(tmp_path):

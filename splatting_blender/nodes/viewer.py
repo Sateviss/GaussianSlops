@@ -1,13 +1,17 @@
 """Viewer node: shows whatever is plugged in (BLENDER_PLAN.md §7 Utility).
 
-Raster-like handles go to the Image Editor with an item slider: Frames → the images; Video Frames and Media →
-frames grabbed with ffmpeg; Arrays → the worker's plots when it made some. Arrays and numbers are
-also summarised on the node. Cameras / Points / Splats come with their milestones.
+The Data socket takes any number of links. Raster-like handles go to the Image Editor with an item slider:
+Frames → the images; Video Frames and Media → frames grabbed with ffmpeg; Arrays → one plot with a panel per
+array and group, stacked in link order, drawn by the worker's Python with matplotlib in the background
+(`python -m splatting_worker --plot`, cached per set of arrays); a single Array whose bake made plots shows
+those. Arrays and numbers are also summarised on the node. Cameras / Points / Splats come with their milestones.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -16,6 +20,7 @@ import bpy
 from .. import engine
 from .. import prefs as P
 from ..core import arrays
+from ..sockets import idname, shape_for
 from .base import SplattingNode
 
 IMAGE_NAME = "Splatting Viewer"
@@ -38,6 +43,8 @@ def items(h: dict | None) -> list[tuple[str, str, object]]:
             out += [(f"{c['id']}/{n}", "file", d / n) for n in c.get("names", [])]
     elif t == "array":
         out = [(g["id"], "file", _root(h, g) / g["plot"]) for g in h.get("groups", []) if g.get("plot")]
+        if not out and h.get("groups"):
+            out = [("plot", "plot", [("", h)])]
     elif t == "video_frames":
         for c in h.get("captures", []):
             dur = float(c.get("probe", {}).get("duration") or 0)
@@ -49,6 +56,46 @@ def items(h: dict | None) -> list[tuple[str, str, object]]:
             else:
                 dur = float(c.get("probe", {}).get("duration") or 0)
                 out += [(f"{c['id']} · {s:.0f} s", "video", (c["path"], float(s))) for s in range(int(dur) + 1)]
+    return out
+
+
+def sources(node) -> list[tuple[str, dict]]:
+    """(name, handle) per link into the Data socket, in link order. The name is the source node's label, plus
+    the output's name when the node has several outputs."""
+    res = engine.results(node.id_data)
+    out = []
+    for sock in node.inputs:
+        if sock.identifier != "data":
+            continue
+        for link in engine._input_links(sock):
+            src = engine.source_socket(link)
+            if src is None or src.node.mute or not engine.is_ours(src.node):
+                continue
+            h = res.get(src.node.name)
+            h = h.outputs.get(src.identifier) if h else None
+            if h is None:
+                continue
+            name = src.node.label or src.node.name
+            if len(src.node.outputs) > 1:
+                name = f"{name} · {src.name}"
+            out.append((name, h))
+    return out
+
+
+def all_items(entries: list[tuple[str, dict]]) -> list[tuple[str, str, object]]:
+    """Items of every connected handle. Several Arrays → one stacked plot of all of them."""
+    arrs = [(n, h) for n, h in entries if arrays.is_array(h)]
+    if len(arrs) > 1 and len(arrs) == len(entries):
+        if not all(h.get("ready") for _n, h in arrs):
+            return []
+        return [("stacked plot of " + ", ".join(n for n, _h in arrs), "plot", arrs)]
+    if len(entries) == 1:
+        name, h = entries[0]
+        return [(label, kind, [(name, h)] if kind == "plot" else payload) for label, kind, payload in items(h)]
+    out = []
+    for name, h in entries:
+        out += [(f"{name}: {label}", kind, [(name, h)] if kind == "plot" else payload)
+                for label, kind, payload in items(h)]
     return out
 
 
@@ -74,6 +121,10 @@ def show_image(path: Path) -> None:
     elif bpy.path.abspath(img.filepath) != str(path):
         img.filepath = str(path)
         img.reload()
+    _show_in_editors(img)
+
+
+def _show_in_editors(img) -> None:
     wm = bpy.context.window_manager
     for w in wm.windows if wm else []:
         for a in w.screen.areas:
@@ -82,13 +133,79 @@ def show_image(path: Path) -> None:
                 a.tag_redraw()
 
 
+_plots: dict = {}  # png path → running Popen
+_failed: dict = {}  # png path → its log
+_wanted: Path | None = None  # the plot the user asked for last: shown when it's ready
+
+
+def _plot_dir() -> Path:
+    return Path(bpy.app.tempdir or ".") / "splatting_viewer"
+
+
+def show_plot(entries: list[tuple[str, dict]]) -> str:
+    """Show the arrays' stacked plot; start drawing it in the background when there is none yet. Returns a
+    status."""
+    global _wanted
+    sig = "|".join(f"{n}|{h.get('hash')}|{h.get('bake_dir')}" for n, h in entries)
+    key = hashlib.sha1(sig.encode()).hexdigest()[:16]
+    png = _plot_dir() / f"plot_{key}.png"
+    _wanted = png
+    if png.is_file():
+        show_image(png)
+        return ""
+    if png in _plots:
+        return "drawing the plot…"
+    if png in _failed:
+        return f"plot failed, see {_failed[png]}"
+    python = P.tool("python")
+    if not python:
+        return "no worker Python to plot with (Preferences → Setup)"
+    spec = arrays.plot_spec(entries, _plot_dir() / "values", png)
+    spec_path = png.with_suffix(".json")
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
+    with open(png.with_suffix(".log"), "w", encoding="utf-8") as log:
+        _plots[png] = subprocess.Popen([python, "-m", "splatting_worker", "--plot", str(spec_path)], stdout=log,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                                       creationflags=_NO_WINDOW)
+    return "drawing the plot…"
+
+
+def poll_plots() -> bool:
+    """Timer: show a plot the user is waiting for once its process is done. True while any is running."""
+    for png, proc in list(_plots.items()):
+        if proc.poll() is None:
+            continue
+        del _plots[png]
+        if png == _wanted:
+            if png.is_file():
+                show_image(png)
+        if not png.is_file():
+            _failed[png] = png.with_suffix(".log")
+    return bool(_plots)
+
+
+def plot_status() -> tuple[str, str] | None:
+    """(text, icon) for the node while the wanted plot is drawing or after it failed."""
+    if _wanted in _plots:
+        return "drawing the plot…", "TIME"
+    if _wanted in _failed:
+        return f"plot failed: {_failed[_wanted]}", "ERROR"
+    return None
+
+
 def refresh(node) -> str:
     """Show the node's current item. Returns its label (or a reason it can't)."""
-    h = engine.result(node).inputs.get("data")
-    its = items(h)
+    entries = sources(node)
+    its = all_items(entries)
     if not its:
-        return "nothing to show" if h is None or h.get("ready") else "input not baked yet"
+        return "input not baked yet" if any(not h.get("ready") for _n, h in entries) else "nothing to show"
     label, kind, payload = its[max(0, min(node.index, len(its) - 1))]
+    if kind == "plot":
+        try:
+            return show_plot(payload) or label
+        except (arrays.ArrayError, OSError) as e:
+            return str(e)
     path = payload if kind == "file" else grab_frame(*payload)
     if path is None or not Path(path).is_file():
         return f"missing: {label}"
@@ -109,14 +226,27 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
 
     node_type = "viewer"
     kind = "LAZY"
-    inputs_def = (("data", "Data", "any", False),)
-    input_tips = {"data": "Anything: images go to the Image Editor, Arrays and numbers are summarised here"}
+    inputs_def = (("data", "Data", "any", True),)
+    input_tips = {"data": "Anything, any number of links: images go to the Image Editor; several Arrays are "
+                          "drawn as one plot, stacked in link order; Arrays and numbers are summarised here"}
 
     index: bpy.props.IntProperty(name="Item", default=0, min=0, update=_on_index,
                                  description="Which frame or plot to show in the Image Editor")
     follow_timeline: bpy.props.BoolProperty(name="Follow Timeline", default=False,
                                             description="Step through the items with the timeline: "
                                                         "item = current frame − scene start frame")
+
+    def sync_sockets(self):
+        # Viewers saved with a single-link Data socket: replace it by a multi-link one, keeping the link.
+        old = next((s for s in self.inputs if s.identifier == "data"), None)
+        if old is not None and not old.is_multi_input:
+            froms = [l.from_socket for l in old.links]
+            self.inputs.remove(old)
+            new = self.inputs.new(idname("any"), "Data", identifier="data", use_multi_input=True)
+            new.display_shape = shape_for(new.bl_idname)
+            for f in froms:
+                self.id_data.links.new(f, new)
+        super().sync_sockets()
 
     def hashed_settings(self, values):
         return {}
@@ -125,33 +255,46 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         return {}, {}
 
     def draw_settings(self, context, layout):
-        h = engine.result(self).inputs.get("data")
-        its = items(h)
-        if h is None:
+        entries = sources(self)
+        if not entries:
             layout.label(text="connect anything", icon="INFO")
             return
-        if "value" in h:
-            v = h["value"]
-            layout.label(text=f"{h.get('type')}: {v:.6g}" if isinstance(v, float) else f"{h.get('type')}: {v}")
+        its = all_items(entries)
+        waiting = False
+        for name, h in entries:
+            box = layout.column(align=True)
+            if "value" in h:
+                v = h["value"]
+                box.label(text=f"{name}: {v:.6g}" if isinstance(v, float) else f"{name}: {v}")
+                continue
+            kind = arrays.describe(h) if arrays.is_array(h) and h.get("ready") else h.get("type")
+            box.label(text=f"{name}: {kind}" if len(entries) > 1 else str(kind))
+            if not h.get("ready"):
+                box.label(text="    not baked yet", icon="TIME")
+                waiting = True
+            elif arrays.is_array(h):
+                try:
+                    rows = arrays.summary_rows(h)
+                    for gid, stats in rows[:8]:
+                        box.label(text="  " + gid)
+                        box.label(text="      " + stats)
+                    if len(rows) > 8:
+                        box.label(text=f"  … {len(rows) - 8} more")
+                except arrays.ArrayError as e:
+                    box.label(text=str(e), icon="ERROR")
+        if not its:
+            if waiting:
+                layout.label(text="nothing to show until the inputs are baked", icon="TIME")
             return
-        layout.label(text=f"{h.get('type')}: {len(its)} item{'s' if len(its) != 1 else ''}")
-        if not h.get("ready"):
-            layout.label(text="input not baked yet", icon="TIME")
-            return
-        if arrays.is_array(h):
-            col = layout.column(align=True)
-            try:
-                for line in arrays.summary(h)[:12]:
-                    col.label(text=line)
-            except arrays.ArrayError as e:
-                col.label(text=str(e), icon="ERROR")
-            if not its:
-                return
-        row = layout.row(align=True)
-        row.prop(self, "index", slider=False)
-        row.label(text=f"/ {max(len(its) - 1, 0)}")
-        layout.prop(self, "follow_timeline")
-        if its:
+        if any(kind == "plot" for _l, kind, _p in its):
+            st = plot_status()
+            if st:
+                layout.label(text=st[0], icon=st[1])
+        if len(its) > 1:
+            row = layout.row(align=True)
+            row.prop(self, "index", slider=False)
+            row.label(text=f"/ {len(its) - 1}")
+            layout.prop(self, "follow_timeline")
             layout.label(text=its[max(0, min(self.index, len(its) - 1))][0])
         op = layout.operator("splatting.viewer_show", text="Show in Image Editor", icon="IMAGE")
         op.tree, op.node = self.id_data.name, self.name
@@ -164,17 +307,17 @@ _last_sig: dict = {}
 
 
 def refresh_viewers():
-    """Called from the timer: re-show a viewer when its input changed (e.g. a bake just finished)."""
+    """Called from the timer: re-show a viewer when its inputs changed (e.g. a bake just finished)."""
     for tree in engine.splatting_trees():
         for n in tree.nodes:
             if n.bl_idname != SplattingViewerNode.bl_idname:
                 continue
-            h = engine.result(n).inputs.get("data")
-            sig = (h or {}).get("hash"), bool((h or {}).get("ready")), n.index
+            entries = sources(n)
+            sig = tuple((name, h.get("hash"), bool(h.get("ready"))) for name, h in entries), n.index
             key = n.as_pointer()
             if _last_sig.get(key) != sig:
                 _last_sig[key] = sig
-                if h and h.get("ready"):
+                if entries and all(h.get("ready") for _n, h in entries):
                     refresh(n)
 
 

@@ -133,7 +133,8 @@ def draw_statusbar(self, context):
 
 MENU = [
     ("Input & Frames", "SplattingInputMenu", ["SplattingMediaNode", "SplattingFrameScoresNode",
-                                               "SplattingPickFramesNode", "SplattingCombineFramesNode"]),
+                                               "SplattingPickFramesNode", "SplattingCombineFramesNode",
+                                               "SplattingTransformFramesNode"]),
     ("Input Values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),
     ("Math", "SplattingMathMenu", ["SplattingMathNode", "SplattingClampNode", "SplattingMapRangeNode",
                                    "SplattingCompareNode", "SplattingBooleanMathNode", "SplattingSwitchNode",
