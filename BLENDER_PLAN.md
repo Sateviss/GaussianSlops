@@ -199,6 +199,12 @@ they describe, tied to it by the domain's identity.
   Deviation, Variance and a Percentile (slider) of an Array; Data Type Float or Vector (per component, the other
   set of outputs hidden). Single numbers over the whole Array, or **Per Group**: each element gets its group's
   statistic as an Array on the same data, so per-element math works (Sharpness ÷ its video's Max).
+- **Float Curve** (as the shader Float Curve): a number or every element of an Array through a curve drawn with
+  Blender's own curve editor, with Factor. A Python node can't own a CurveMapping, so each node keeps a hidden
+  shader node tree (`.Splatting Curve`, one Float Curve node) behind a pointer property (saved, copied and
+  appended with the node, removed with it) and draws its widget. Curve edits give no update callback: the timer
+  compares the points every tick (0.25 s while a Float Curve exists). Evaluated from a 1025-sample table with
+  numpy; the curve's points and Extend mode are in the hash.
 - Later, if needed: **Sample by time** (an Array on one video's frames
   read at another domain's times), a **Time** Array output on Frame Scores (then Start/End become Compare
   nodes too).

@@ -479,6 +479,43 @@ if s["Mapper"] == "baked":
         st.data_type = "VECTOR"
         r = engine.results(tree)
         check(r[st.name].state == "error" and "Float" in r[st.name].error, f"wrong Data Type: {r[st.name].error}")
+        # Float Curve: Blender's curve widget on a hidden helper tree; identity by default, edits picked up by the
+        # timer's poll (the hash changes), Factor, Extend Extrapolated; deleting the node removes its helper.
+        from splatting_blender.nodes import curves as CU  # noqa: E402
+
+        st.data_type, st.per_group = "FLOAT", False
+        fc = tree.nodes.new("SplattingFloatCurveNode")
+        tree.links.new(div.outputs["value"], sk(fc, "value"))
+        helper_name = fc.curve_tree.name if fc.curve_tree else None
+        r = engine.results(tree)
+        x = A.load(r[div.name].outputs["value"])[0]
+        y = A.load(r[fc.name].outputs["value"])[0] if A.is_array(r[fc.name].outputs.get("value")) else np.zeros(0)
+        check(helper_name and helper_name.startswith(".Splatting Curve") and np.allclose(y, x, atol=1e-3),
+              f"Float Curve: identity by default ({helper_name}) {r[fc.name].error}")
+        h0 = r[fc.name].hash
+        CU.poll_curves()
+        mp = CU._helper(fc).mapping
+        mp.curves[0].points[1].location = (1.0, 0.5)
+        mp.update()
+        check(CU.poll_curves() and not CU.poll_curves(), "a curve edit is seen once by the timer poll")
+        engine.touch()
+        r = engine.results(tree)
+        y = A.load(r[fc.name].outputs["value"])[0]
+        check(r[fc.name].hash != h0 and np.allclose(y, 0.5 * x, atol=2e-3), f"edited curve: {float(np.abs(y - 0.5 * x).max()):.4f}")
+        tree.links.remove(next(iter(sk(fc, "value").links)))
+        sk(fc, "value").default_value = 0.5
+        sk(fc, "factor").default_value = 0.5
+        engine.touch()
+        r = engine.results(tree)
+        check(abs(r[fc.name].outputs["value"]["value"] - (0.5 * 0.5 + 0.5 * 0.25)) < 2e-3, f"Factor 0.5: {r[fc.name].outputs['value']}")
+        mp.extend = "EXTRAPOLATED"
+        sk(fc, "value").default_value = 2.0
+        sk(fc, "factor").default_value = 1.0
+        engine.touch()
+        r = engine.results(tree)
+        check(abs(r[fc.name].outputs["value"]["value"] - 1.0) < 5e-3, f"Extend Extrapolated: {r[fc.name].outputs['value']}")
+        tree.nodes.remove(fc)
+        check(helper_name not in bpy.data.node_groups, "deleting a Float Curve removes its curve tree")
         stv = tree.nodes.new("SplattingArrayStatisticNode")
         stv.data_type = "VECTOR"
         tree.links.new(sk(cxyz, "vector", True), sk(stv, "array"))

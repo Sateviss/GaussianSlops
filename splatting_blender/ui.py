@@ -144,7 +144,7 @@ MENU = [
     ("Math", "SplattingMathMenu", ["SplattingMathNode", "SplattingClampNode", "SplattingMapRangeNode",
                                    "SplattingCompareNode", "SplattingBooleanMathNode", "SplattingSwitchNode",
                                    "SplattingFloatToIntNode", "SplattingRollingNode",
-                                   "SplattingArrayStatisticNode"]),
+                                   "SplattingArrayStatisticNode", "SplattingFloatCurveNode"]),
     ("Vector", "SplattingVectorMenu", ["SplattingCombineXYZNode", "SplattingSeparateXYZNode",
                                        "SplattingVectorMathNode"]),
     ("Utility", "SplattingUtilityMenu", ["SplattingViewerNode"]),
