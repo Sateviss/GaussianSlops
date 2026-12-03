@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from ..images import read_image
+from ..images import frame_ext, read_image, write_image
 from ..runtime import Job, JobError, node
 
 
@@ -105,7 +105,7 @@ def pick_frames(job: Job) -> dict:
     """Decode again and write only the picked frames as JPEGs (grab() skips without converting). Which frames
     is decided by the add-on (its `sample_sharpest` / `sample_uniform`) and arrives as the job's plan."""
     _decoder_threads(job)
-    quality = int(job.settings.get("jpeg_quality", 95))
+    ext = frame_ext(job.settings)
     caps = [c for c in job.plan.get("captures", []) if c.get("kind") == "video"]
     if not caps:
         raise JobError("no frames picked")
@@ -126,8 +126,8 @@ def pick_frames(job: Job) -> dict:
                 if i in wanted:
                     ok, frame = cap.retrieve()
                     if ok:
-                        name = f"{i:06d}.jpg"
-                        if not cv2.imwrite(str(d / name), frame, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+                        name = f"{i:06d}{ext}"
+                        if not write_image(d / name, frame, job.settings):
                             raise JobError(f"could not write {d / name}")
                         names.append(name)
                         kept_idx.append(i)
@@ -172,14 +172,29 @@ def transform_image(img: np.ndarray, s: dict) -> np.ndarray:
     return np.ascontiguousarray(img)
 
 
+def refocus(c: dict, before: tuple, after: tuple, scale: float) -> None:
+    """Keep a capture's start focal (EXIF, attached intrinsics) right after cropping/rotating/scaling: the focal in
+    pixels scales with `scale` only, while "× long side" is relative to the new long side."""
+    k = scale * max(before) / max(max(after), 1)
+    for key in ("exif", "intrinsics"):
+        d = c.get(key)
+        if d and d.get("focal_factor"):
+            d = c[key] = dict(d, focal_factor=round(float(d["focal_factor"]) * k, 6))
+            if key == "exif":
+                f_px = d["focal_factor"] * max(after)
+                d.update(width=after[0], height=after[1],
+                         focal_35mm=round(f_px * float(np.hypot(36, 24)) / float(np.hypot(*after)), 1))
+
+
 @node("transform_frames")
 def transform_frames(job: Job) -> dict:
-    """Crop / flip / rotate / scale every frame of every capture and write JPEGs with the same names (.jpg).
+    """Crop / flip / rotate / scale every frame of every capture and write them with the same names (extension of
+    the Format). A start focal the frames carry (EXIF, attached intrinsics) follows the new geometry.
     Frames already written by an interrupted bake are kept (written under a temporary name, then renamed)."""
     from concurrent.futures import ThreadPoolExecutor
     import os
 
-    s, quality = job.settings, int(job.settings.get("jpeg_quality", 95))
+    s, ext = job.settings, frame_ext(job.settings)
     h = job.input("frames")
     root = Path(h.get("bake_dir") or "")
     caps = h.get("captures", [])
@@ -190,9 +205,9 @@ def transform_frames(job: Job) -> dict:
         rel_dir = f"images/{c['id']}"
         d = job.out_dir / rel_dir
         d.mkdir(parents=True, exist_ok=True)
-        names = [Path(n).with_suffix(".jpg").name for n in c.get("names", [])]
+        names = [Path(n).with_suffix(ext).name for n in c.get("names", [])]
         if len(set(n.lower() for n in names)) != len(names):
-            raise JobError(f"{c['id']}: two frames differ only by extension, so their .jpg names collide")
+            raise JobError(f"{c['id']}: two frames differ only by extension, so their {ext} names collide")
 
         def one(pair):
             name_in, name_out = pair
@@ -202,8 +217,8 @@ def transform_frames(job: Job) -> dict:
                 if img is None:
                     raise JobError(f"can't read {src / name_in}")
                 img = transform_image(img, s)
-                tmp = dst.with_name(dst.stem + ".part.jpg")
-                if not cv2.imwrite(str(tmp), img, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+                tmp = dst.with_name(dst.stem + ".part" + ext)
+                if not write_image(tmp, img, s):
                     raise JobError(f"could not write {tmp}")
                 os.replace(tmp, dst)
                 size = img.shape[1], img.shape[0]
@@ -219,7 +234,11 @@ def transform_frames(job: Job) -> dict:
         else:  # everything was already written: read one back
             img = read_image(d / names[0]) if names else None
             size = (img.shape[1], img.shape[0]) if img is not None else (0, 0)
-        out.append({**c, "dir": rel_dir, "names": names, "width": size[0], "height": size[1]})
+        first = read_image(src / c["names"][0]) if c.get("names") else None
+        new = {**c, "dir": rel_dir, "names": names, "width": size[0], "height": size[1]}
+        if first is not None:
+            refocus(new, (first.shape[1], first.shape[0]), size, float(s.get("scale", 1.0)))
+        out.append(new)
         info[c["id"]] = f"{len(names)} frames · {size[0]}×{size[1]}"
         print(f"{c['id']}: {len(names)} frames → {size[0]}×{size[1]}", flush=True)
     return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)

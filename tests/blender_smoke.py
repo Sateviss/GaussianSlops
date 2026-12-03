@@ -202,6 +202,37 @@ if r[tf.name].state == "baked":
         check(got == transformed_size(*src, s_tf) == (out_c["width"], out_c["height"]),
               f"{out_c['id']}: {src} → {got}, {len(out_c['names'])} of {len(src_c['names'])} frames")
 
+# Lossless frames: PNG is its own bake; back to JPEG finds the JPEG bake again (its hash is unchanged).
+pick.image_format = "PNG"
+check(states(tree)["Pick Frames"] == "stale" and not next(s for s in pick.inputs if s.identifier == "jpeg_quality").enabled,
+      "PNG: Pick Frames stale, JPEG Quality hidden")
+pick.image_format = "JPEG"
+check(states(tree)["Pick Frames"] == "baked" and next(s for s in pick.inputs if s.identifier == "jpeg_quality").enabled, "back to JPEG: bake reused")
+
+# Detect EXIF on the photos → Transform Frames (PNG) keeps the EXIF focal in step → Attach Intrinsics From EXIF.
+de = tree.nodes.new("SplattingDetectExifNode")
+tree.links.new(tree.nodes["Media"].outputs["photos"], de.inputs["frames"])
+tf2 = tree.nodes.new("SplattingTransformFramesNode")
+tf2.rotate, tf2.image_format = "CW90", "PNG"
+tf2.inputs["scale"].default_value = 0.5
+tree.links.new(de.outputs["frames"], tf2.inputs["frames"])
+ai2 = tree.nodes.new("SplattingAttachIntrinsicsNode")
+ai2.focal_source = "EXIF"
+tree.links.new(tf2.outputs["frames"], ai2.inputs["frames"])
+check(engine.bake(tree, tf2.name) == [de.name, tf2.name], "EXIF → Transform bake plan")
+runtime.run_until_idle(timeout=600)
+r = engine.results(tree)
+check(r[de.name].state == "baked" and r[tf2.name].state == "baked", f"EXIF and PNG transform baked: {r[de.name].error} {r[tf2.name].error}")
+if r[tf2.name].state == "baked":
+    print("   exif:", r[de.name].info, flush=True)
+    e_in = r[de.name].outputs["frames"]["captures"][0]["exif"]
+    c_out = r[tf2.name].outputs["frames"]["captures"][0]
+    check(0.6 < e_in.get("focal_factor", 0) < 0.75, f"EXIF focal {e_in}")
+    check(c_out["names"][0].endswith(".png") and (Path(r[tf2.name].outputs["frames"]["bake_dir"]) / c_out["dir"] / c_out["names"][0]).is_file(), "PNG frames written")
+    check(abs(c_out["exif"]["focal_factor"] - e_in["focal_factor"]) < 1e-3 and c_out["exif"]["width"] == c_out["width"],
+          f"rotate + half size keep the focal share: {c_out['exif']}")
+    check("(EXIF)" in next(iter(r[ai2.name].info.values())), f"From EXIF: {r[ai2.name].info}")
+
 # A Viewer with two Arrays draws one plot with both stacked.
 from splatting_blender.nodes import viewer as V  # noqa: E402
 

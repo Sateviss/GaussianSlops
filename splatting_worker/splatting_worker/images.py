@@ -17,3 +17,15 @@ import numpy as np
 def read_image(path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | None:
     """cv2.imread with the pixels as stored (EXIF orientation ignored, as COLMAP does). None if unreadable."""
     return cv2.imread(str(path), flags | cv2.IMREAD_IGNORE_ORIENTATION)
+
+
+def frame_ext(settings: dict) -> str:
+    """File extension of frames a node writes: its Format setting (JPEG unless "PNG")."""
+    return ".png" if settings.get("image_format") == "PNG" else ".jpg"
+
+
+def write_image(path, img: np.ndarray, settings: dict) -> bool:
+    """Write a frame in the node's Format: JPEG at its quality, or lossless PNG (COLMAP 4.2.1 can't read WebP)."""
+    if str(path).lower().endswith(".png"):
+        return cv2.imwrite(str(path), img, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+    return cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, int(settings.get("jpeg_quality", 95))])

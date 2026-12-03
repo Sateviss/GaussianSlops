@@ -89,3 +89,46 @@ def test_link_or_copy_falls_back_to_copies(tmp_path, monkeypatch):
     assert W.link_or_copy(src, dst, ["a.jpg", "b.jpg"]) == "copied"
     assert sorted(p.name for p in dst.iterdir()) == ["a.jpg", "b.jpg"]
     assert W.link_or_copy(src, dst, ["a.jpg", "b.jpg"]) == "copied"  # resumes over its own copies
+
+
+def test_exif_focal_factor_matches_measured():
+    from splatting_worker.nodes.exif import focal_factor
+
+    # Galaxy S25 photos: 23 mm eq. on 4000×3000; COLMAP fitted 0.669 × long side on the sample scene.
+    assert focal_factor(23, 4000, 3000) == pytest.approx(0.664, abs=0.001)
+
+
+def test_exif_summary_and_groups():
+    from splatting_worker.nodes.exif import group_key, summary
+
+    a = dict(make="samsung", model="Galaxy S25", width=4000, height=3000, focal_35mm=23.0, focal_mm=5.4)
+    b = dict(a, focal_35mm=69.0, focal_mm=16.0)
+    assert group_key(a) == group_key(b)
+    s = summary([a, a, b])
+    assert s["focal_35mm"] == 23.0 and "varies" in s["note"]
+    assert "focal_factor" not in summary([dict(make="x", width=10, height=10)])
+
+
+def test_refocus_after_crop_rotate_scale():
+    from splatting_worker.nodes.frames import refocus
+
+    c = dict(exif=dict(focal_factor=0.664, focal_35mm=23.0), intrinsics=dict(model="OPENCV", focal_factor=0.7))
+    # 4000×3000 → rotate (3000×4000) → scale 0.5 → 1500×2000: the long side halves with the focal: unchanged.
+    refocus(c, (4000, 3000), (1500, 2000), 0.5)
+    assert c["exif"]["focal_factor"] == pytest.approx(0.664) and c["intrinsics"]["focal_factor"] == pytest.approx(0.7)
+    assert c["exif"]["focal_35mm"] == pytest.approx(23.0, abs=0.1)
+    # Cropping 10 % off the left of a 4000-wide frame: same focal in px, shorter long side, longer equivalent.
+    refocus(c, (4000, 3000), (3600, 3000), 1.0)
+    assert c["exif"]["focal_factor"] == pytest.approx(0.664 * 4000 / 3600, rel=1e-5)
+    assert c["exif"]["width"] == 3600 and c["exif"]["focal_35mm"] > 23.0
+
+
+def test_png_is_lossless_and_jpeg_default(tmp_path):
+    from splatting_worker.images import frame_ext, read_image, write_image
+
+    assert frame_ext({}) == ".jpg" and frame_ext({"image_format": "PNG"}) == ".png"
+    img = (np.random.default_rng(0).random((40, 60, 3)) * 255).astype(np.uint8)
+    assert write_image(tmp_path / f"a{frame_ext({'image_format': 'PNG'})}", img, {})
+    assert (read_image(tmp_path / "a.png") == img).all()
+    assert write_image(tmp_path / "a.jpg", img, {"jpeg_quality": 90})
+    assert not (read_image(tmp_path / "a.jpg") == img).all()

@@ -135,7 +135,7 @@ MENU = [
     ("Input & Frames", "SplattingInputMenu", ["SplattingMediaNode", "SplattingFrameScoresNode",
                                                "SplattingPickFramesNode", "SplattingCombineFramesNode",
                                                "SplattingTransformFramesNode"]),
-    ("Sparse Reconstruction", "SplattingSparseMenu", ["SplattingAttachIntrinsicsNode", "SplattingFeaturesNode",
+    ("Sparse Reconstruction", "SplattingSparseMenu", ["SplattingDetectExifNode", "SplattingAttachIntrinsicsNode", "SplattingFeaturesNode",
                                                       "SplattingMatchNode", "SplattingGlobalMapperNode",
                                                       "SplattingIncrementalMapperNode"]),
     ("Input Values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),

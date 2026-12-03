@@ -28,6 +28,38 @@ def load_times(h: dict, c: dict) -> np.ndarray:
     return _times_cache[key]
 
 
+FORMATS = [("JPEG", "JPEG", "Lossy and small (≈ 0.5 MB per 1080×1920 frame at quality 95)"),
+           ("PNG", "PNG", "Lossless, ≈ 5× the size of JPEG: nodes that write frames after each other add no error "
+                          "(COLMAP 4.2.1 can't read WebP)")]
+
+
+def _format_changed(self, context):
+    self.sync_sockets()
+    on_change(self, context)
+
+
+class WritesFrames:
+    """Mixin for nodes that write frames: a Format setting, JPEG Quality shown only for JPEG."""
+
+    image_format: bpy.props.EnumProperty(name="Format", items=FORMATS, default="JPEG", update=_format_changed,
+                                         description="File format of the written frames")
+
+    def hashed_settings(self, values):
+        s = super().hashed_settings(values)
+        if self.image_format != "JPEG":  # only when it applies, so JPEG bakes keep their hashes
+            s["image_format"] = self.image_format
+        return s
+
+    def sync_sockets(self):
+        super().sync_sockets()
+        for sock in self.inputs:
+            if sock.identifier == "jpeg_quality" and sock.enabled != (self.image_format == "JPEG"):
+                sock.enabled = self.image_format == "JPEG"
+
+    def draw_format(self, layout):
+        layout.prop(self, "image_format", expand=True)
+
+
 class SplattingFrameScoresNode(SplattingNode, bpy.types.Node):
     """Decode each video once: every frame's time (Video Frames) and sharpness (an Array on them). No pixels
     are kept"""
@@ -59,9 +91,9 @@ class SplattingFrameScoresNode(SplattingNode, bpy.types.Node):
         return inputs
 
 
-class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
-    """Keep one frame per 1/N s, among the selected ones, and write those frames as JPEGs. The count updates
-    live; Bake writes them"""
+class SplattingPickFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
+    """Keep one frame per 1/N s, among the selected ones, and write those frames as JPEG or PNG. The count
+    updates live; Bake writes them"""
 
     bl_idname = "SplattingPickFramesNode"
     bl_label = "Pick Frames"
@@ -88,7 +120,7 @@ class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
          dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
     )
     outputs_def = (("frames", "Frames", "frames"),)
-    output_tips = {"frames": "The picked frames as JPEGs, one folder per video, in the video's own (distorted) "
+    output_tips = {"frames": "The picked frames (JPEG or PNG), one folder per video, in the video's own (distorted) "
                              "space. Available once baked"}
     required_inputs = ("frames",)
     hashed_props = ("mode",)
@@ -143,6 +175,7 @@ class SplattingPickFramesNode(SplattingNode, bpy.types.Node):
 
     def draw_settings(self, context, layout):
         layout.prop(self, "mode", expand=True)
+        self.draw_format(layout)
 
 
 class SplattingCombineFramesNode(SplattingNode, bpy.types.Node):
@@ -185,8 +218,8 @@ ROTATIONS = [("NONE", "None", "Keep the orientation"), ("CW90", "90° Clockwise"
              ("180", "180°", "Turn upside down"), ("CCW90", "90° Counter-clockwise", "Turn a quarter counter-clockwise")]
 
 
-class SplattingTransformFramesNode(SplattingNode, bpy.types.Node):
-    """Crop, flip, rotate in quarter turns and scale every frame, and write the results as JPEGs. Use it before
+class SplattingTransformFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
+    """Crop, flip, rotate in quarter turns and scale every frame, and write the results as JPEG or PNG. Use it before
     anything measures the frames (intrinsics, features): those depend on the image geometry"""
 
     bl_idname = "SplattingTransformFramesNode"
@@ -212,8 +245,9 @@ class SplattingTransformFramesNode(SplattingNode, bpy.types.Node):
          dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
     )
     outputs_def = (("frames", "Frames", "frames"),)
-    output_tips = {"frames": "The transformed frames as JPEGs, one folder per capture, same captures and frame "
-                             "names (extension .jpg). Available once baked"}
+    output_tips = {"frames": "The transformed frames, one folder per capture, same captures and frame names "
+                             "(extension of the Format). A start focal (EXIF, intrinsics) follows the new geometry. "
+                             "Available once baked"}
     required_inputs = ("frames",)
     hashed_props = ("rotate", "flip_x", "flip_y")
 
@@ -228,7 +262,7 @@ class SplattingTransformFramesNode(SplattingNode, bpy.types.Node):
         h = inputs["frames"]
         if (h.get("space") or {}).get("kind", "raw") != "raw":
             raise NodeError("transform raw frames, before Undistort")
-        if not h.get("captures"):
+        if h.get("ready") and not h.get("captures"):  # not baked yet: no captures to check
             raise NodeError("the connected Frames are empty")
         return inputs
 
@@ -247,6 +281,7 @@ class SplattingTransformFramesNode(SplattingNode, bpy.types.Node):
         return info
 
     def draw_settings(self, context, layout):
+        self.draw_format(layout)
         layout.prop(self, "rotate", text="")
         row = layout.row(align=True)
         row.prop(self, "flip_x", toggle=True)

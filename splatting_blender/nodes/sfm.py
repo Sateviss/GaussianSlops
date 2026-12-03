@@ -24,6 +24,30 @@ _MODEL_TIPS = {
 }
 
 
+class SplattingDetectExifNode(SplattingNode, bpy.types.Node):
+    """Read camera make, model and focal length from the photos' EXIF (Pillow, in the worker). Photo captures are
+    split by device + size, one camera each. Put it before anything that rewrites the photos (Transform Frames),
+    which keeps the EXIF focal in step with its crop and scale"""
+
+    bl_idname = "SplattingDetectExifNode"
+    bl_label = "Detect EXIF"
+    bl_icon = "INFO"
+
+    node_type = "detect_exif"
+    inputs_def = (("frames", "Frames", "frames", False),)
+    input_tips = {"frames": "Frames with the original photos (Media's Photos, or Combine Frames). Video frames pass "
+                            "through with the container's make/model"}
+    outputs_def = (("frames", "Frames", "frames"),)
+    output_tips = {"frames": "The same frames with EXIF per capture; photo captures split by device + size. Attach "
+                             "Intrinsics' From EXIF mode reads the focal"}
+    required_inputs = ("frames",)
+
+    def preview(self, inputs, values):
+        caps = inputs["frames"].get("captures", [])
+        n = sum(len(c.get("names", [])) for c in caps if c.get("kind") != "video")
+        return {"_todo": f"reads the EXIF of {n} photos"}
+
+
 class SplattingAttachIntrinsicsNode(SplattingNode, bpy.types.Node):
     """Start intrinsics for every capture in the Frames: camera model and focal length. Use one node per chain
     when captures need different values, then Combine Frames"""
@@ -47,6 +71,11 @@ class SplattingAttachIntrinsicsNode(SplattingNode, bpy.types.Node):
     required_inputs = ("frames",)
     hashed_props = ("camera_model",)
 
+    focal_source: bpy.props.EnumProperty(
+        name="Focal", default="STATIC", update=on_change, description="Where the start focal comes from",
+        items=[("STATIC", "Static", "The Focal × Long Side value for every capture"),
+               ("EXIF", "From EXIF", "Each capture's EXIF focal (Detect EXIF upstream); captures without one (video) "
+                                     "use Focal × Long Side")])
     camera_model: bpy.props.EnumProperty(
         name="Camera Model", default="OPENCV", update=on_change,
         items=[(m, m.replace("_", " ").title(), _MODEL_TIPS[m]) for m in CAMERA_MODELS],
@@ -58,17 +87,30 @@ class SplattingAttachIntrinsicsNode(SplattingNode, bpy.types.Node):
             raise NodeError("attach intrinsics to raw frames, before Undistort")
         root = Path(h.get("bake_dir") or "")
         f = float(values["focal_factor"])
+        from_exif = self.focal_source == "EXIF"
+        if from_exif and not any("exif" in c for c in h.get("captures", [])):
+            raise NodeError("From EXIF needs Detect EXIF upstream")
         caps, info = [], {}
         for c in h.get("captures", []):
-            intr = dict(model=self.camera_model, focal_factor=f)
+            fe = (c.get("exif") or {}).get("focal_factor") if from_exif else None
+            intr = dict(model=self.camera_model, focal_factor=float(fe or f))
             caps.append(dict(c, dir=str(root / c["dir"]), intrinsics=intr))
-            info[c["id"]] = f"{self.camera_model} · " + focal_text(f, c.get("width"), c.get("height"))
+            src = " (EXIF)" if fe else " (no EXIF focal)" if from_exif else ""
+            info[c["id"]] = f"{self.camera_model} · " + focal_text(intr["focal_factor"], c.get("width"),
+                                                                    c.get("height")) + src
         if not caps:
             raise NodeError("the connected Frames are empty")
         return {"frames": dict(h, captures=caps)}, info
 
+    def hashed_settings(self, values):
+        s = super().hashed_settings(values)
+        if self.focal_source != "STATIC":  # only when it applies, so earlier bakes keep their hashes
+            s["focal_source"] = self.focal_source
+        return s
+
     def draw_settings(self, context, layout):
         layout.prop(self, "camera_model", text="")
+        layout.prop(self, "focal_source", expand=True)
 
 
 class SplattingFeaturesNode(SplattingNode, bpy.types.Node):
@@ -107,7 +149,7 @@ class SplattingFeaturesNode(SplattingNode, bpy.types.Node):
                                    description="0 = the preferences' default (automatic). Never changes the result")
 
     def convert_inputs(self, inputs):
-        if not inputs["frames"].get("captures"):
+        if inputs["frames"].get("ready") and not inputs["frames"].get("captures"):
             raise NodeError("the connected Frames are empty")
         return inputs
 
@@ -303,5 +345,5 @@ class SplattingIncrementalMapperNode(_Mapper, bpy.types.Node):
         layout.prop(self, "relaxed")
 
 
-CLASSES = [SplattingAttachIntrinsicsNode, SplattingFeaturesNode, SplattingMatchNode, SplattingGlobalMapperNode,
+CLASSES = [SplattingDetectExifNode, SplattingAttachIntrinsicsNode, SplattingFeaturesNode, SplattingMatchNode, SplattingGlobalMapperNode,
            SplattingIncrementalMapperNode]
