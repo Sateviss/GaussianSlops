@@ -167,7 +167,9 @@ _wanted: Path | None = None  # the plot the user asked for last: shown when it's
 
 
 def _plot_dir() -> Path:
-    return Path(bpy.app.tempdir or ".") / "splatting_viewer"
+    d = Path(bpy.app.tempdir or ".") / "splatting_viewer"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def show_plot(entries: list[tuple[str, dict]]) -> str:

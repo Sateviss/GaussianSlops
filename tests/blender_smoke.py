@@ -283,6 +283,22 @@ if r[rs.name].state == "baked":
 # A Viewer with two Arrays draws one plot with both stacked.
 from splatting_blender.nodes import viewer as V  # noqa: E402
 
+# A baked Array alone in a session that hasn't shown anything yet (no viewer temp folder): the plot is drawn.
+import shutil  # noqa: E402
+
+shutil.rmtree(Path(bpy.app.tempdir or ".") / "splatting_viewer", ignore_errors=True)
+v1 = tree.nodes.new("SplattingViewerNode")
+tree.links.new(tree.nodes["Frame Scores"].outputs["sharpness"], v1.inputs["data"])
+try:
+    status = V.refresh(v1)
+except OSError as e:
+    status = f"error: {e}"
+t0 = time.time()
+while V.poll_plots() and time.time() - t0 < 60:
+    time.sleep(0.2)
+check(not status.startswith("error") and V.plot_status() is None, f"plot of one baked Array, no temp folder yet: {status} {V.plot_status()}")
+tree.nodes.remove(v1)
+
 v2 = tree.nodes.new("SplattingViewerNode")
 tree.links.new(tree.nodes["Frame Scores"].outputs["sharpness"], v2.inputs["data"])
 tree.links.new(tree.nodes["Sharp Enough"].outputs["value"], v2.inputs["data"])
