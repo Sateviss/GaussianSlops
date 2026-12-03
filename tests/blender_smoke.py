@@ -642,6 +642,29 @@ if s["Mapper"] == "baked":
         pc.frames = "0, x"
         check(engine.results(tree)[pc.name].state == "error", "Pick Cameras rejects a bad frame list")
 
+        # Triangulate (poses fixed) and Bundle Adjust (gauge fixed) on the mapper's model.
+        tr = tree.nodes.new("SplattingTriangulateNode")
+        tree.links.new(tree.nodes["Match"].outputs["database"], tr.inputs["database"])
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], tr.inputs["cameras"])
+        ba = tree.nodes.new("SplattingBundleAdjustNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], ba.inputs["cameras"])
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], ba.inputs["points"])
+        for nd in (tr, ba):
+            engine.bake(tree, nd.name)
+            runtime.run_until_idle(timeout=1800)
+        r = engine.results(tree)
+        z0 = scene3d.load_npz(cams)
+        for nd in (tr, ba):
+            oc, op = r[nd.name].outputs.get("cameras", {}), r[nd.name].outputs.get("points", {})
+            ok = r[nd.name].state == "baked" and oc.get("n") == cams["n"] and op.get("n", 0) > 1000
+            moved = float("nan")
+            if ok:
+                z1 = scene3d.load_npz(oc)
+                ok = list(map(str, z1["names"])) == list(map(str, z0["names"]))
+                moved = float(np.median(np.linalg.norm(z1["C"] - z0["C"], axis=1)))
+                ok = ok and (moved < 1e-9 if nd is tr else moved < 0.01 * scene3d.spread(z0["C"]))
+            check(ok, f"{nd.bl_label}: {r[nd.name].state} {r[nd.name].error} {r[nd.name].info} median move {moved:.2e}")
+
         # Detect Markers → Scale (printed size) → Align (a marker); Distance to Cameras follows the scale.
         dm = tree.nodes.new("SplattingDetectMarkersNode")
         tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dm.inputs["cameras"])

@@ -277,6 +277,110 @@ class SplattingRegisterImagesNode(SplattingNode, bpy.types.Node):
             layout.prop(self, "relaxed")
 
 
+def _same_bake_points(inputs):
+    cams, pts = inputs["cameras"], inputs.get("points")
+    if cams.get("ready") and pts and pts.get("ready") and not CO.same_model(cams, pts):
+        raise NodeError("the Points come from another model than the Cameras")
+    if pts and pts.get("bake_dir") and cams.get("bake_dir") and pts.get("bake_dir") != cams.get("bake_dir"):
+        raise NodeError("connect the Points of the same node as the Cameras (optionally through Filter Points)")
+
+
+_POINTS_TIP = ("Optional: the model's Points through Filter Points: the removed points are deleted from the model "
+               "first")
+
+
+class SplattingTriangulateNode(SplattingNode, bpy.types.Node):
+    """Triangulate the matches again with every pose fixed (COLMAP's point_triangulator): after Register Images,
+    or to rebuild the points from scratch. The poses don't move, so the coordinates stay"""
+
+    bl_idname = "SplattingTriangulateNode"
+    bl_label = "Triangulate"
+    bl_icon = "MESH_DATA"
+
+    node_type = "triangulate"
+    node_version = 1
+    inputs_def = (("database", "Database", "database", False), ("cameras", "Cameras", "cameras", False),
+                  ("points", "Points", "points", False))
+    input_tips = {"database": "Match's database (the one the model was made from)",
+                  "cameras": "The model's Cameras (a mapper's, Register Images', Bundle Adjust's)",
+                  "points": _POINTS_TIP + " (with Clear Points off)"}
+    outputs_def = (("cameras", "Cameras", "cameras"), ("points", "Points", "points"))
+    output_tips = {"cameras": "The same frames and poses (intrinsics refined only with Refine Intrinsics)",
+                   "points": "The new points"}
+    required_inputs = ("database", "cameras")
+    hashed_props = ("clear_points", "refine_intrinsics")
+
+    clear_points: bpy.props.BoolProperty(
+        name="Clear Points", default=True, update=on_change,
+        description="Start from no points (COLMAP's default). Off: keep the existing points and extend their tracks")
+    refine_intrinsics: bpy.props.BoolProperty(
+        name="Refine Intrinsics", default=False, update=on_change,
+        description="Let the final bundle adjustment of the points also refine focal length and distortion")
+
+    def convert_inputs(self, inputs):
+        _same_bake_points(inputs)
+        db = inputs["database"]
+        if db.get("ready") and not db.get("matched"):
+            raise NodeError("the database has no matches: connect Match's database")
+        if self.clear_points and inputs.get("points"):
+            inputs = {k: v for k, v in inputs.items() if k != "points"}  # cleared anyway
+        return inputs
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "clear_points")
+        layout.prop(self, "refine_intrinsics")
+
+
+class SplattingBundleAdjustNode(SplattingNode, bpy.types.Node):
+    """Refine poses, intrinsics and points of the whole model together (COLMAP's bundle adjustment, CPU). The
+    gauge is fixed, so Align and Scale downstream still fit"""
+
+    bl_idname = "SplattingBundleAdjustNode"
+    bl_label = "Bundle Adjust"
+    bl_icon = "MOD_MESHDEFORM"
+
+    node_type = "bundle_adjust"
+    node_version = 1
+    inputs_def = (("cameras", "Cameras", "cameras", False), ("points", "Points", "points", False))
+    input_tips = {"cameras": "The model's Cameras", "points": _POINTS_TIP}
+    outputs_def = (("cameras", "Cameras", "cameras"), ("points", "Points", "points"))
+    output_tips = {"cameras": "The refined Cameras", "points": "The refined Points"}
+    params_def = (("max_iterations", "Max Iterations", "int",
+                   dict(default=100, min=1, soft_max=500,
+                        description="Ceres iterations at most (COLMAP's default 100); it usually converges earlier")),)
+    required_inputs = ("cameras",)
+    hashed_props = ("refine_poses", "refine_focal", "refine_principal_point", "refine_distortion", "loss")
+    perf_props = (("threads", "threads"),)
+
+    refine_poses: bpy.props.BoolProperty(name="Refine Poses", default=True, update=on_change,
+                                         description="Move the frames (off: only points and intrinsics change)")
+    refine_focal: bpy.props.BoolProperty(name="Refine Focal Length", default=True, update=on_change,
+                                         description="Refine each camera's focal length")
+    refine_principal_point: bpy.props.BoolProperty(
+        name="Refine Principal Point", default=False, update=on_change,
+        description="Refine the principal point too (COLMAP leaves it fixed: it is poorly constrained)")
+    refine_distortion: bpy.props.BoolProperty(name="Refine Distortion", default=True, update=on_change,
+                                              description="Refine the lens distortion parameters")
+    loss: bpy.props.EnumProperty(
+        name="Loss", default="TRIVIAL", update=on_change,
+        description="How large reprojection errors count",
+        items=[("TRIVIAL", "Squared", "Plain least squares (COLMAP's default)"),
+               ("SOFT_L1", "Soft L1", "Large errors count less: robust to some wrong matches"),
+               ("CAUCHY", "Cauchy", "Large errors count much less: most robust, can ignore real errors")])
+    threads: bpy.props.IntProperty(name="Threads", default=0, min=0, max=256,
+                                   description="0 = the preferences' default (automatic). Never changes the result")
+
+    def convert_inputs(self, inputs):
+        _same_bake_points(inputs)
+        return inputs
+
+    def draw_settings(self, context, layout):
+        col = layout.column(align=True)
+        for p in ("refine_poses", "refine_focal", "refine_principal_point", "refine_distortion"):
+            col.prop(self, p)
+        layout.prop(self, "loss")
+
+
 ARUCO_DICTS = ["DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250",
                "DICT_6X6_50", "DICT_6X6_100", "DICT_6X6_250", "DICT_7X7_50", "DICT_7X7_250",
                "DICT_ARUCO_ORIGINAL", "DICT_APRILTAG_36h11"]
@@ -583,5 +687,5 @@ def on_depsgraph_update(scene, depsgraph):
 
 
 CLASSES = [SplattingFindLostCamerasNode, SplattingPickCamerasNode, SPLATTING_OT_pick_cameras_add,
-           SplattingRegisterImagesNode, SplattingDetectMarkersNode, SplattingAlignNode,
+           SplattingRegisterImagesNode, SplattingTriangulateNode, SplattingBundleAdjustNode, SplattingDetectMarkersNode, SplattingAlignNode,
            SplattingScaleNode, SPLATTING_OT_place_empty]

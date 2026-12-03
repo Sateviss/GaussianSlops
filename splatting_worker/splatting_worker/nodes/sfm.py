@@ -645,6 +645,126 @@ def register_images(job: Job) -> dict:
     return dict(outputs=outputs, info=info)
 
 
+def _load_model(job: Job):
+    """(reconstruction, Cameras handle, points deleted first): the Cameras' model, minus the points a Filter Points
+    on the linked Points removed."""
+    import pycolmap
+
+    cams, pts = job.input("cameras"), job.input("points", required=False)
+    rec = pycolmap.Reconstruction(str(Path(cams["bake_dir"]) / cams["model"]))
+    keep, removed = points_keep(pts), 0
+    if keep is not None:
+        with np.load(Path(pts["bake_dir"]) / pts["file"]) as z:
+            ids = z["ids"]
+        for pid in ids[~keep]:
+            if rec.exists_point3D(int(pid)):
+                rec.delete_point3D(int(pid))
+                removed += 1
+    return rec, cams, removed
+
+
+def _export_edited(job: Job, rec, cams: dict, info: dict) -> dict:
+    """Write the edited model into the bake (sparse/0, cameras.npz, points.npz) and its output handles. Poses are
+    fixed or gauge-fixed, so the Cameras' coordinate frame (Align / Scale) carries over."""
+    image_root = cams.get("image_root")
+    if image_root and Path(image_root).is_dir():
+        job.progress.set(message="colours and export", fraction=0.92)
+        rec.extract_colors_for_all_images(str(image_root))
+    sparse = job.out_dir / "sparse" / "0"
+    sparse.mkdir(parents=True, exist_ok=True)
+    rec.write(str(sparse))
+    export_model(rec, job.out_dir)
+    common = dict(model="sparse/0", image_root=image_root, coords=cams.get("coords"))
+    outputs = {
+        "cameras": dict(type="cameras", file="cameras.npz", captures=cams.get("captures", []),
+                        n=rec.num_reg_images(), **common),
+        "points": dict(type="points", file="points.npz", n=rec.num_points3D(), visibility="tracks",
+                       attributes=POINT_ATTRIBUTES, **common),
+    }
+    return dict(outputs=outputs, info=info)
+
+
+def _health(rec) -> str:
+    rec.update_point_3d_errors()  # stored errors are stale after triangulation / bundle adjustment
+    return (f"{rec.num_points3D():,} points · reprojection {rec.compute_mean_reprojection_error():.3f} px · "
+            f"track {rec.compute_mean_track_length():.2f}")
+
+
+@node("triangulate")
+def triangulate(job: Job) -> dict:
+    """Triangulate the matches again with every pose fixed: COLMAP's `point_triangulator` (pycolmap
+    `triangulate_points`: triangulation, track merging and completion, bundle adjustment of the points only). Clear
+    Points starts from no points (COLMAP's default), else the existing tracks are extended. Runs on a copy of the
+    database (COLMAP writes to the database it reads)."""
+    import time
+
+    import pycolmap
+
+    t0 = time.time()
+    rec, cams, removed = _load_model(job)
+    before = _health(rec)
+    _h, db, images = _db_and_images(job)
+    opts = pycolmap.IncrementalPipelineOptions()
+    opts.ba_global_function_tolerance = 1e-6
+    job.progress.set(message="triangulating (poses fixed)", fraction=0.1)
+    tmp_out = job.out_dir / "triangulated"
+    tmp_out.mkdir(parents=True, exist_ok=True)
+    rec = pycolmap.triangulate_points(rec, str(db), str(images), str(tmp_out),
+                                      clear_points=bool(job.settings.get("clear_points", True)), options=opts,
+                                      refine_intrinsics=bool(job.settings.get("refine_intrinsics", False)))
+    shutil.rmtree(tmp_out, ignore_errors=True)
+    db.unlink()
+    info = {"before": before + (f" ({removed:,} filtered out first)" if removed else ""), "after": _health(rec),
+            "time": f"{time.time() - t0:.0f} s"}
+    return _export_edited(job, rec, cams, info)
+
+
+@node("bundle_adjust")
+def bundle_adjust(job: Job) -> dict:
+    """COLMAP's bundle adjustment of the whole model (Ceres, CPU: this pycolmap has no CUDA solver). Poses, focal,
+    principal point and distortion refined by switch; with poses refined the gauge is fixed by two frames, so the
+    model doesn't drift and Align / Scale still fit. Ceres' direct sparse solver is kept up to 100 000 images: its
+    default switches to an iterative one above 1000 images (sample scene, 1296 frames, 529 k points: 58 s direct vs
+    250 s iterative, same result)."""
+    import time
+
+    import pycolmap
+
+    t0 = time.time()
+    s = job.settings
+    rec, cams, removed = _load_model(job)
+    before = _health(rec)
+    c0 = {i: np.asarray(rec.image(i).projection_center()) for i in rec.reg_image_ids()}
+    o = pycolmap.BundleAdjustmentOptions()
+    o.refine_focal_length = bool(s.get("refine_focal", True))
+    o.refine_principal_point = bool(s.get("refine_principal_point", False))
+    o.refine_extra_params = bool(s.get("refine_distortion", True))
+    o.refine_rig_from_world = bool(s.get("refine_poses", True))
+    o.refine_sensor_from_rig = False  # one camera per frame: no rigs
+    o.print_summary = True
+    o.ceres.loss_function_type = getattr(pycolmap.LossFunctionType, s.get("loss", "TRIVIAL"))
+    o.ceres.max_num_images_direct_sparse_cpu_solver = 100000
+    o.ceres.solver_options.max_num_iterations = int(s.get("max_iterations", 100))
+    o.ceres.solver_options.function_tolerance = 1e-6
+    threads = int(job.perf.get("threads", 0) or 0)
+    o.ceres.solver_options.num_threads = threads or -1
+    cfg = pycolmap.BundleAdjustmentConfig()
+    for i in rec.reg_image_ids():
+        cfg.add_image(i)
+    if o.refine_rig_from_world:
+        cfg.fix_gauge(pycolmap.BundleAdjustmentGauge.TWO_CAMS_FROM_WORLD)
+    job.progress.set(message=f"bundle adjustment of {rec.num_reg_images():,} frames, "
+                             f"{rec.num_points3D():,} points (no progress until it ends)", fraction=0.1)
+    summary = pycolmap.create_default_bundle_adjuster(o, cfg, rec).solve()
+    moved = np.array([np.linalg.norm(np.asarray(rec.image(i).projection_center()) - c) for i, c in c0.items()])
+    info = {"before": before + (f" ({removed:,} filtered out first)" if removed else ""), "after": _health(rec),
+            "solver": summary.brief_report() if hasattr(summary, "brief_report") else str(summary.termination_type),
+            "time": f"{time.time() - t0:.0f} s"}
+    if o.refine_rig_from_world and len(moved):
+        info["moved"] = f"frames moved median {np.median(moved):.3g}, max {moved.max():.3g} model units"
+    return _export_edited(job, rec, cams, info)
+
+
 def detect_aruco(gray: np.ndarray, dictionary: str) -> list[tuple[int, np.ndarray]]:
     """ArUco markers in one grey image: [(marker id, 4×2 corners)], sub-pixel refined, in COLMAP's pixel
     convention (pixel centres at +0.5) and the marker's own corner order (clockwise from its top-left), so corner k

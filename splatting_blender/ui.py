@@ -139,6 +139,7 @@ MENU = [
                                                       "SplattingMatchNode", "SplattingGlobalMapperNode",
                                                       "SplattingIncrementalMapperNode"]),
     ("Model Editing", "SplattingCamerasMenu", ["SplattingFindLostCamerasNode", "SplattingPickCamerasNode", "SplattingRegisterImagesNode",
+                                                "SplattingTriangulateNode", "SplattingBundleAdjustNode",
                                                 "SplattingDetectMarkersNode", "SplattingAlignNode", "SplattingScaleNode"]),
     ("Points", "SplattingPointsMenu", ["SplattingPointAttributesNode", "SplattingDistanceToCamerasNode",
                                        "SplattingFilterPointsNode",
