@@ -550,6 +550,22 @@ def points_keep(h: dict | None) -> np.ndarray | None:
         return z[g.get("key", "values")].astype(bool)
 
 
+def keep_selected_frames(rec, cams: dict) -> list[str]:
+    """Cameras through Select Cameras: deregister the frames not kept (COLMAP's `deregister_frame`, as notebook 02
+    builds its PatchMatch subset). Returns their names."""
+    keep = points_keep(cams)  # same mask format as Filter Points'
+    if keep is None:
+        return []
+    with np.load(Path(cams["bake_dir"]) / cams["file"]) as z:
+        ids = z["image_ids"]
+    gone = []
+    for iid in ids[~keep]:
+        if rec.exists_image(int(iid)) and rec.image(int(iid)).has_pose:
+            gone.append(rec.image(int(iid)).name)
+            rec.deregister_frame(rec.image(int(iid)).frame_id)
+    return gone
+
+
 @node("register_images")
 def register_images(job: Job) -> dict:
     """Drop the frames the add-on lists (`plan.drop`) (COLMAP's `deregister_frame`: their observations go, points
@@ -565,6 +581,7 @@ def register_images(job: Job) -> dict:
     h_db, cams, pts = job.input("database", required=False), job.input("cameras"), job.input("points", required=False)
     root = Path(cams["bake_dir"])
     rec = pycolmap.Reconstruction(str(root / cams["model"]))
+    unselected = set(keep_selected_frames(rec, cams))  # left out, never registered again
     before = {rec.image(i).name for i in rec.reg_image_ids()}
     keep = points_keep(pts)
     removed_points = 0
@@ -599,7 +616,8 @@ def register_images(job: Job) -> dict:
         mapper = pycolmap.IncrementalMapper(cache)
         mapper.begin_reconstruction(rec)
         reg0 = set(rec.reg_image_ids())
-        todo = lost_ids + [i for i in cache.images if i not in reg0 and i not in lost_ids]
+        todo = lost_ids + [i for i in cache.images if i not in reg0 and i not in lost_ids
+                           and rec.image(i).name not in unselected]
         total, done, rounds = len(todo), 0, 0
         while todo:  # repeat: a registered frame adds points that can let its neighbours register
             rounds += 1
@@ -652,6 +670,7 @@ def _load_model(job: Job):
 
     cams, pts = job.input("cameras"), job.input("points", required=False)
     rec = pycolmap.Reconstruction(str(Path(cams["bake_dir"]) / cams["model"]))
+    keep_selected_frames(rec, cams)
     keep, removed = points_keep(pts), 0
     if keep is not None:
         with np.load(Path(pts["bake_dir"]) / pts["file"]) as z:
@@ -684,10 +703,15 @@ def _export_edited(job: Job, rec, cams: dict, info: dict) -> dict:
     return dict(outputs=outputs, info=info)
 
 
-def _health(rec) -> str:
+def _health(rec) -> tuple[int, float, float]:
     rec.update_point_3d_errors()  # stored errors are stale after triangulation / bundle adjustment
-    return (f"{rec.num_points3D():,} points · reprojection {rec.compute_mean_reprojection_error():.3f} px · "
-            f"track {rec.compute_mean_track_length():.2f}")
+    return rec.num_points3D(), rec.compute_mean_reprojection_error(), rec.compute_mean_track_length()
+
+
+def _health_info(before, after, removed: int) -> dict:
+    """Short node lines: points, reprojection error and track length, before → after."""
+    return {"points": f"{before[0]:,} → {after[0]:,}" + (f" ({removed:,} filtered out first)" if removed else ""),
+            "error": f"{before[1]:.3f} → {after[1]:.3f} px", "track": f"{before[2]:.2f} → {after[2]:.2f} views"}
 
 
 @node("triangulate")
@@ -714,8 +738,7 @@ def triangulate(job: Job) -> dict:
                                       refine_intrinsics=bool(job.settings.get("refine_intrinsics", False)))
     shutil.rmtree(tmp_out, ignore_errors=True)
     db.unlink()
-    info = {"before": before + (f" ({removed:,} filtered out first)" if removed else ""), "after": _health(rec),
-            "time": f"{time.time() - t0:.0f} s"}
+    info = {**_health_info(before, _health(rec), removed), "time": f"{time.time() - t0:.0f} s"}
     return _export_edited(job, rec, cams, info)
 
 
@@ -757,11 +780,13 @@ def bundle_adjust(job: Job) -> dict:
                              f"{rec.num_points3D():,} points (no progress until it ends)", fraction=0.1)
     summary = pycolmap.create_default_bundle_adjuster(o, cfg, rec).solve()
     moved = np.array([np.linalg.norm(np.asarray(rec.image(i).projection_center()) - c) for i, c in c0.items()])
-    info = {"before": before + (f" ({removed:,} filtered out first)" if removed else ""), "after": _health(rec),
-            "solver": summary.brief_report() if hasattr(summary, "brief_report") else str(summary.termination_type),
+    report = summary.brief_report() if hasattr(summary, "brief_report") else ""
+    its = re.search(r"Iterations: (\d+)", report)
+    info = {**_health_info(before, _health(rec), removed),
+            "solver": str(summary.termination_type).split(".")[-1].lower() + (f" · {its.group(1)} iterations" if its else ""),
             "time": f"{time.time() - t0:.0f} s"}
     if o.refine_rig_from_world and len(moved):
-        info["moved"] = f"frames moved median {np.median(moved):.3g}, max {moved.max():.3g} model units"
+        info["moved"] = f"median {np.median(moved):.3g} · max {moved.max():.3g} units"
     return _export_edited(job, rec, cams, info)
 
 
@@ -819,8 +844,13 @@ def detect_markers(job: Job) -> dict:
     cams = job.input("cameras")
     dictionary = job.settings.get("dictionary", "DICT_6X6_250")
     rec = pycolmap.Reconstruction(str(Path(cams["bake_dir"]) / cams["model"]))
+    keep_selected_frames(rec, cams)
     with np.load(Path(cams["bake_dir"]) / cams["file"]) as z:
+        sel = points_keep(cams)
         names, image_ids = [str(n) for n in z["names"]], [int(i) for i in z["image_ids"]]
+        if sel is not None:
+            names = [n for n, k in zip(names, sel) if k]
+            image_ids = [i for i, k in zip(image_ids, sel) if k]
     root = Path(cams.get("image_root") or "")
     job.progress.set(total=len(names), message="detecting markers")
 

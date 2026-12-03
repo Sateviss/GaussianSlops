@@ -140,6 +140,32 @@ def parse_ids(text: str) -> list[int]:
     return [int(t) for t in text.replace(",", " ").split() if t.strip().lstrip("-").isdigit()]
 
 
+def select_frames(names, selection=None, captures=(), every: int = 1, offset: int = 0,
+                  invert: bool = False) -> np.ndarray:
+    """Select Cameras' rule over name-sorted frames `<capture>/<frame>`: the Selection (or all), only the listed
+    captures (none listed: all), every N-th frame of each capture starting at `offset`; `invert` flips the result
+    (e.g. every 8th inverted = the training frames when every 8th is held out). Raises ValueError for an unknown
+    capture."""
+    n = len(names)
+    keep = np.ones(n, bool) if selection is None else np.asarray(selection, bool).copy()
+    groups = capture_groups(names)
+    if captures:
+        have = {c for c, _s, _e in groups}
+        unknown = [c for c in captures if c not in have]
+        if unknown:
+            raise ValueError(f"no capture {', '.join(unknown)} (have {', '.join(sorted(have))})")
+        in_caps = np.zeros(n, bool)
+        for c, s, e in groups:
+            in_caps[s:e] = c in captures
+        keep &= in_caps
+    if every > 1:
+        nth = np.zeros(n, bool)
+        for _c, s, e in groups:
+            nth[s:e] = (np.arange(e - s) - offset) % every == 0
+        keep &= nth
+    return ~keep if invert else keep
+
+
 def parse_ranges(text: str) -> list[int]:
     """"12, 40-43 7" → [7, 12, 40, 41, 42, 43] (sorted, unique). Raises ValueError on anything else."""
     out = set()

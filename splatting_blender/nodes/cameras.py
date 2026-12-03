@@ -5,6 +5,7 @@ Ref: notebooks/01_video_to_sparse.py §6c (lost cameras), §7 (orientation), §8
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import bpy
@@ -17,15 +18,12 @@ from ..core.sfm import (auto_upright, camera_jumps, capture_groups, format_range
 from .. import engine
 from ..engine import NodeError
 from .base import SplattingNode, on_change
-from .points import keep_mask, points_file
+from .points import camera_arrays, keep_mask, points_file
 
 
 def load_cameras(h: dict) -> dict:
-    try:
-        with np.load(Path(h.get("bake_dir") or "") / h["file"]) as z:
-            return {k: z[k] for k in ("names", "C")}
-    except (OSError, KeyError) as e:
-        raise NodeError(f"can't read the cameras: {e}") from e
+    """Names and centres of the (kept) frames."""
+    return camera_arrays(h, ("names", "C"))
 
 
 class SplattingFindLostCamerasNode(SplattingNode, bpy.types.Node):
@@ -140,6 +138,95 @@ class SplattingPickCamerasNode(SplattingNode, bpy.types.Node):
                                    ("SHOWN", "Shown Frame", "OUTLINER_OB_CAMERA")):
             op = row.operator("splatting.pick_cameras_add", text=text, icon=icon)
             op.tree, op.node, op.source = self.id_data.name, self.name, source
+
+
+class SplattingSelectCamerasNode(SplattingNode, bpy.types.Node):
+    """Keep a subset of the frames: by Selection, by capture, every N-th. Instant: the same Cameras with a
+    kept-frame mask (like Filter Points), which the Viewer and every node reading Cameras honour; baked nodes work
+    on the model with only those frames"""
+
+    bl_idname = "SplattingSelectCamerasNode"
+    bl_label = "Select Cameras"
+    bl_icon = "FILTER"
+
+    kind = "LIGHT"
+    node_type = "select_cameras"
+    node_version = 1
+    inputs_def = (("cameras", "Cameras", "cameras", False), ("selection", "Selection", "array", False))
+    input_tips = {"cameras": "The Cameras to take frames from",
+                  "selection": "Optional: frames to keep (true/false per frame, measured on these Cameras), e.g. "
+                               "Pick Cameras, or Find Lost Cameras → Compare → Boolean Math Not"}
+    params_def = (("every", "Every N-th", "int",
+                   dict(default=1, min=1, soft_max=30,
+                        description="Keep every N-th frame of each capture (1 = all; 3 = every 3rd, e.g. the "
+                                    "PatchMatch subset)")),
+                  ("offset", "Offset", "int",
+                   dict(default=0, min=0, soft_max=30,
+                        description="Which frame of each N to keep (0 = the first)")))
+    outputs_def = (("cameras", "Cameras", "cameras"),)
+    output_tips = {"cameras": "The kept frames. Arrays measured on the input Cameras don't fit these: measure "
+                              "again, or select first"}
+    required_inputs = ("cameras",)
+    hashed_props = ("captures", "invert")
+
+    captures: bpy.props.StringProperty(
+        name="Captures", default="", update=on_change,
+        description="Capture folders to keep, comma-separated (e.g. \"phone/20261130_110811\"); empty = all. The "
+                    "node lists the captures it has")
+    invert: bpy.props.BoolProperty(
+        name="Invert", default=False, update=on_change,
+        description="Keep the other frames instead (e.g. every 8th inverted = the frames left after holding out "
+                    "every 8th)")
+
+    def compute(self, inputs, values):
+        from ..core.sfm import select_frames
+
+        cams, sel = inputs["cameras"], inputs.get("selection")
+        try:
+            with np.load(Path(cams.get("bake_dir") or "") / cams["file"]) as z:
+                all_names = z["names"]
+        except (OSError, KeyError) as e:
+            raise NodeError(f"can't read the cameras: {e}") from e
+        before = keep_mask(cams)
+        idx = np.arange(len(all_names)) if before is None else np.flatnonzero(before)
+        names = all_names[idx]
+        a = None
+        if sel:
+            if sel.get("domain") not in (cams.get("hash"), *cams.get("aliases", [])):
+                raise NodeError("Selection must be an Array on these Cameras (e.g. Pick Cameras of them)")
+            try:
+                vals = arrays.load(sel)
+            except arrays.ArrayError as e:
+                raise NodeError(str(e)) from e
+            a = np.concatenate(vals) if vals else np.zeros(0, bool)
+            if a.dtype != np.bool_:
+                raise NodeError("Selection must be yes/no: turn the measure into one with Compare")
+            if len(a) != len(names):
+                raise NodeError(f"Selection has {len(a)} values for {len(names)} frames")
+        caps = {c.strip() for c in self.captures.split(",") if c.strip()}
+        try:
+            mask = select_frames(names, a, caps, int(values["every"]), int(values["offset"]), self.invert)
+        except ValueError as e:
+            raise NodeError(str(e)) from e
+        keep = np.zeros(len(all_names), bool)
+        keep[idx[mask]] = True
+        tag = hashlib.sha1(f"{cams['hash']}|{np.packbits(keep).tobytes().hex()}".encode()).hexdigest()[:16]
+        out = {k: v for k, v in cams.items() if k not in ("hash", "ready", "domain", "aliases")}
+        src = cams.get("source", cams["hash"])  # the unselected Cameras the mask runs over
+        out.update(n=int(keep.sum()), source=src, keep=dict(type="array", domain=src, dtype="bool",
+                                                hash=f"keep_{tag}", groups=[dict(id="all", n=len(keep))],
+                                                values=[keep]))
+        info = {"kept": f"{int(mask.sum()):,} of {len(names):,} frames"}
+        groups = capture_groups(names)
+        info["captures"] = ", ".join(f"{c} ({int(mask[s:e].sum())}/{e - s})" for c, s, e in groups[:6]) + \
+            (f" … {len(groups) - 6} more" if len(groups) > 6 else "")
+        if not mask.any():
+            raise NodeError("no frames left")
+        return {"cameras": out}, info
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "captures")
+        layout.prop(self, "invert")
 
 
 class SPLATTING_OT_pick_cameras_add(bpy.types.Operator):
@@ -686,6 +773,6 @@ def on_depsgraph_update(scene, depsgraph):
             return
 
 
-CLASSES = [SplattingFindLostCamerasNode, SplattingPickCamerasNode, SPLATTING_OT_pick_cameras_add,
+CLASSES = [SplattingFindLostCamerasNode, SplattingPickCamerasNode, SplattingSelectCamerasNode, SPLATTING_OT_pick_cameras_add,
            SplattingRegisterImagesNode, SplattingTriangulateNode, SplattingBundleAdjustNode, SplattingDetectMarkersNode, SplattingAlignNode,
            SplattingScaleNode, SPLATTING_OT_place_empty]

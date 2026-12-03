@@ -642,6 +642,30 @@ if s["Mapper"] == "baked":
         pc.frames = "0, x"
         check(engine.results(tree)[pc.name].state == "error", "Pick Cameras rejects a bad frame list")
 
+        # Select Cameras: every 3rd frame (instant mask); the Viewer shows those; a bake keeps only those.
+        scs = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], scs.inputs["cameras"])
+        sk(scs, "every").default_value = 3
+        r = engine.results(tree)
+        sc_out = r[scs.name].outputs.get("cameras", {})
+        z0 = scene3d.load_npz(cams)
+        want = sum(len(range(0, e - s, 3)) for _c, s, e in __import__("splatting_blender.core.sfm", fromlist=["x"]).capture_groups(z0["names"]))
+        check(r[scs.name].state == "ready" and sc_out.get("n") == want and len(scene3d.load_npz(sc_out)["names"]) == want,
+              f"select every 3rd: {r[scs.name].state} {r[scs.name].error} {r[scs.name].info} want {want}")
+        vsc = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(scs.outputs["cameras"], vsc.inputs["data"])
+        V.refresh(vsc)
+        fr = [o for o in bpy.data.objects if o.name.startswith(f"{vsc.name}: ") and o.type == "MESH"]
+        check(len(fr) == 1 and len(fr[0].data.vertices) == 5 * want, f"viewer shows {want} selected frustums")
+        bas = tree.nodes.new("SplattingBundleAdjustNode")
+        bas.refine_poses = False
+        tree.links.new(scs.outputs["cameras"], bas.inputs["cameras"])
+        engine.bake(tree, bas.name)
+        runtime.run_until_idle(timeout=900)
+        r = engine.results(tree)
+        check(r[bas.name].state == "baked" and r[bas.name].outputs["cameras"]["n"] == want,
+              f"bake on selected cameras keeps {want} frames: {r[bas.name].state} {r[bas.name].error} {r[bas.name].info}")
+
         # Triangulate (poses fixed) and Bundle Adjust (gauge fixed) on the mapper's model.
         tr = tree.nodes.new("SplattingTriangulateNode")
         tree.links.new(tree.nodes["Match"].outputs["database"], tr.inputs["database"])

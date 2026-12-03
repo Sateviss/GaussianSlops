@@ -27,6 +27,18 @@ def keep_mask(h: dict) -> np.ndarray | None:
         raise NodeError(f"can't read the kept points: {e}") from e
 
 
+def camera_arrays(h: dict, keys: tuple[str, ...]) -> dict:
+    """Per-frame arrays from a Cameras file (names, C, R, K, image_ids), only the kept frames when the Cameras come
+    through Select Cameras."""
+    try:
+        with np.load(Path(h.get("bake_dir") or "") / h["file"]) as z:
+            d = {k: z[k] for k in keys}
+    except (OSError, KeyError) as e:
+        raise NodeError(f"can't read the cameras: {e}") from e
+    keep = keep_mask(h)
+    return d if keep is None else {k: v[keep] for k, v in d.items()}
+
+
 def same_points(h: dict) -> list[str]:
     """Hashes Arrays on these exact points may carry: their own, and those of the Points they were repainted from
     (Set Point Colour)."""
@@ -138,8 +150,7 @@ class SplattingDistanceToCamerasNode(SplattingNode, bpy.types.Node):
         try:
             with np.load(points_file(h)) as z:
                 xyz = z["xyz"].astype(np.float64)
-            with np.load(Path(cams.get("bake_dir") or "") / cams["file"]) as z:
-                centres = z["C"]
+            centres = camera_arrays(cams, ("C",))["C"]
         except (OSError, KeyError) as e:
             raise NodeError(f"can't read the points or cameras: {e}") from e
         if not len(centres):

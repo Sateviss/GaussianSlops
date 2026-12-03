@@ -32,7 +32,8 @@ Milestones from the plan (§10):
 - [x] **Register Images, Detect Markers, Align, Scale**: Register Images drops the selected frames (e.g. Find Lost Cameras → Compare) and registers them again plus any frame no model has, kept poses fixed (pycolmap, CPU). Detect Markers finds ArUco tags in every frame and triangulates their corners; the Viewer labels them by id. Align (an Empty you place and turn, or one or more markers) and Scale (printed marker size, or a factor) take any of Cameras, Points and Markers and change only the coordinates the links carry: instant, nothing rewritten. The Viewer draws markers as red corner brackets with a "#id".
 - [x] **Hand edits of the camera set**: the Viewer's Look Through Camera (a Blender camera at the shown frame, COLMAP intrinsics, the original image as background) and Show Frustums; Pick Cameras (typed frame numbers, frustums selected in Edit Mode, or the shown frame) → Register Images, which can also Only Remove them.
 - [x] **Triangulate and Bundle Adjust**: COLMAP's point triangulator with every pose fixed (from scratch or extending the tracks), and a whole-model bundle adjustment (poses, focal, principal point, distortion by switch; robust loss; gauge fixed so Align / Scale still fit; Ceres' direct solver above 1000 frames, ≈ 4× faster there).
-- [ ] M2 rest · M3 rest (select cameras, mirrors, shapes) · M4 rasters & masks · M5 dense · M6 splats · M7 polish · M8 4D points · M9 4D splats
+- [x] **Select Cameras**: an instant subset of the frames (a Selection, captures, every N-th, invert) as a kept-frame mask that the Viewer and every node reading Cameras honour; baked nodes work on the model with only those frames.
+- [ ] M2 rest · M3 rest (mirrors, shapes) · M4 rasters & masks · M5 dense · M6 splats · M7 polish · M8 4D points · M9 4D splats
 
 ## Setup (Windows)
 

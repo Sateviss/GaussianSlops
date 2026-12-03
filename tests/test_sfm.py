@@ -257,3 +257,18 @@ def test_frame_ranges():
     assert format_ranges([43, 7, 12, 40, 41, 42]) == "7, 12, 40-43" and format_ranges([]) == ""
     with pytest.raises(ValueError):
         parse_ranges("3, x")
+
+
+def test_select_frames():
+    from core.sfm import select_frames
+
+    names = [f"a/{i:03d}" for i in range(6)] + [f"b/{i:03d}" for i in range(4)]
+    assert select_frames(names).all()
+    assert select_frames(names, every=3).nonzero()[0].tolist() == [0, 3, 6, 9]
+    assert select_frames(names, every=3, offset=1).nonzero()[0].tolist() == [1, 4, 7]
+    assert select_frames(names, captures={"b"}).nonzero()[0].tolist() == [6, 7, 8, 9]
+    sel = np.zeros(10, bool)
+    sel[[0, 1, 7]] = True
+    assert select_frames(names, sel, captures={"a"}, invert=True).nonzero()[0].tolist() == [2, 3, 4, 5, 6, 7, 8, 9]
+    with pytest.raises(ValueError):
+        select_frames(names, captures={"c"})

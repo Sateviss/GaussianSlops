@@ -31,11 +31,16 @@ _npz: dict = {}
 
 
 def load_npz(h: dict) -> dict:
+    """The handle's file as arrays. Cameras through Select Cameras: only the kept frames (every per-frame array)."""
     path = Path(h.get("bake_dir") or "") / h["file"]
     key = (str(path), h.get("hash"))
     if key not in _npz:
         with np.load(path) as z:
-            _npz[key] = {k: z[k] for k in z.files}
+            d = {k: z[k] for k in z.files}
+        keep = keep_of(h) if h.get("type") == "cameras" else None
+        if keep is not None:
+            d = {k: (v[keep] if v.ndim and len(v) == len(keep) else v) for k, v in d.items()}
+        _npz[key] = d
         while len(_npz) > 8:
             _npz.pop(next(iter(_npz)))
     return _npz[key]
@@ -198,8 +203,10 @@ def show_cameras(name: str, h: dict, scale: float = 1.0):
 
 
 def cameras_file(h: dict) -> str:
-    """The Cameras' file: the same for every Align / Scale of one model, so frame numbers match."""
-    return str(Path(h.get("bake_dir") or "") / h["file"])
+    """The Cameras' file plus their kept-frame mask: the same for every Align / Scale of one model and selection,
+    so frame numbers match."""
+    path = str(Path(h.get("bake_dir") or "") / h["file"])
+    return path + (f"|{h['keep'].get('hash')}" if h.get("keep") else "")
 
 
 def picked_frames(h: dict, source: str) -> list[int]:
