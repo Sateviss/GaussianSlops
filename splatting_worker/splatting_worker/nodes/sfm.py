@@ -552,16 +552,17 @@ def points_keep(h: dict | None) -> np.ndarray | None:
 
 @node("register_images")
 def register_images(job: Job) -> dict:
-    """Drop the frames the add-on lists (`plan.drop`), then register them again and every frame of the database
-    no model has yet, one by one with COLMAP's mapper steps: PnP, triangulation, local bundle adjustment, the kept
-    frames' poses fixed. No global retriangulation or bundle adjustment (19 GB on 7000 frames). Points a Filter
+    """Drop the frames the add-on lists (`plan.drop`) (COLMAP's `deregister_frame`: their observations go, points
+    left with < 2 drop out). Unless `remove_only`, register them again and every frame of the database no model has
+    yet, one by one with COLMAP's mapper steps: PnP, triangulation, local bundle adjustment, the kept frames' poses
+    fixed. No global retriangulation or bundle adjustment (19 GB on 7000 frames). Points a Filter
     Points removed are deleted first, so registration only trusts the kept ones. Ref: notebook 01 §6c."""
     import time
 
     import pycolmap
 
     t0 = time.time()
-    h_db, cams, pts = job.input("database"), job.input("cameras"), job.input("points", required=False)
+    h_db, cams, pts = job.input("database", required=False), job.input("cameras"), job.input("points", required=False)
     root = Path(cams["bake_dir"])
     rec = pycolmap.Reconstruction(str(root / cams["model"]))
     before = {rec.image(i).name for i in rec.reg_image_ids()}
@@ -578,44 +579,45 @@ def register_images(job: Job) -> dict:
     lost_ids = [i for i in rec.reg_image_ids() if rec.image(i).name in drop]
     for i in lost_ids:
         rec.deregister_frame(rec.image(i).frame_id)
-    job.progress.set(message="reading the database", fraction=0.05)
+    if not job.settings.get("remove_only"):  # else: the dropped frames stay out, nothing is registered
+        job.progress.set(message="reading the database", fraction=0.05)
 
-    opts = pycolmap.IncrementalPipelineOptions()
-    opts.fix_existing_frames = True  # kept frames keep their poses: only the dropped / new ones are placed
-    opts.ba_refine_focal_length = False
-    opts.ba_refine_extra_params = False
-    opts.ba_refine_principal_point = False
-    m_opts = opts.get_mapper()
-    m_opts.abs_pose_refine_focal_length = False
-    m_opts.abs_pose_refine_extra_params = False
-    if job.settings.get("relaxed"):
-        m_opts.abs_pose_min_num_inliers, m_opts.abs_pose_min_inlier_ratio = 15, 0.15
-    db = pycolmap.Database.open(str(Path(h_db["bake_dir"]) / h_db["file"]))
-    cache = pycolmap.DatabaseCache.create(db, pycolmap.DatabaseCacheOptions(min_num_matches=opts.min_num_matches))
-    db.close()
-    tri, ba = opts.get_triangulation(), opts.get_local_bundle_adjustment()
-    mapper = pycolmap.IncrementalMapper(cache)
-    mapper.begin_reconstruction(rec)
-    reg0 = set(rec.reg_image_ids())
-    todo = lost_ids + [i for i in cache.images if i not in reg0 and i not in lost_ids]
-    total, done, rounds = len(todo), 0, 0
-    while todo:  # repeat: a registered frame adds points that can let its neighbours register
-        rounds += 1
-        got = []
-        for i in todo:
-            if mapper.register_next_image(m_opts, i):
-                mapper.triangulate_image(tri, i)
-                mapper.iterative_local_refinement(opts.ba_local_max_refinements, opts.ba_local_max_refinement_change,
-                                                  m_opts, ba, tri, i)
-                got.append(i)
-                done += 1
-                job.progress.set(fraction=0.1 + 0.8 * done / max(total, 1),
-                                 message=f"round {rounds}: registered {done} of {total}")
-        if not got:
-            break
-        todo = [i for i in todo if i not in set(got)]
-    mapper.end_reconstruction(False)  # the model is updated in place
-    del mapper, cache
+        opts = pycolmap.IncrementalPipelineOptions()
+        opts.fix_existing_frames = True  # kept frames keep their poses: only the dropped / new ones are placed
+        opts.ba_refine_focal_length = False
+        opts.ba_refine_extra_params = False
+        opts.ba_refine_principal_point = False
+        m_opts = opts.get_mapper()
+        m_opts.abs_pose_refine_focal_length = False
+        m_opts.abs_pose_refine_extra_params = False
+        if job.settings.get("relaxed"):
+            m_opts.abs_pose_min_num_inliers, m_opts.abs_pose_min_inlier_ratio = 15, 0.15
+        db = pycolmap.Database.open(str(Path(h_db["bake_dir"]) / h_db["file"]))
+        cache = pycolmap.DatabaseCache.create(db, pycolmap.DatabaseCacheOptions(min_num_matches=opts.min_num_matches))
+        db.close()
+        tri, ba = opts.get_triangulation(), opts.get_local_bundle_adjustment()
+        mapper = pycolmap.IncrementalMapper(cache)
+        mapper.begin_reconstruction(rec)
+        reg0 = set(rec.reg_image_ids())
+        todo = lost_ids + [i for i in cache.images if i not in reg0 and i not in lost_ids]
+        total, done, rounds = len(todo), 0, 0
+        while todo:  # repeat: a registered frame adds points that can let its neighbours register
+            rounds += 1
+            got = []
+            for i in todo:
+                if mapper.register_next_image(m_opts, i):
+                    mapper.triangulate_image(tri, i)
+                    mapper.iterative_local_refinement(opts.ba_local_max_refinements, opts.ba_local_max_refinement_change,
+                                                      m_opts, ba, tri, i)
+                    got.append(i)
+                    done += 1
+                    job.progress.set(fraction=0.1 + 0.8 * done / max(total, 1),
+                                     message=f"round {rounds}: registered {done} of {total}")
+            if not got:
+                break
+            todo = [i for i in todo if i not in set(got)]
+        mapper.end_reconstruction(False)  # the model is updated in place
+        del mapper, cache
     job.progress.set(message="colours and export", fraction=0.92)
     image_root = cams.get("image_root")
     if image_root and Path(image_root).is_dir():
@@ -630,7 +632,9 @@ def register_images(job: Job) -> dict:
             "dropped": f"{len(lost_ids)}, {back} came back" + (f"; {new} frames no model had" if new else ""),
             "points": f"{rec.num_points3D():,}" + (f" ({removed_points:,} filtered out first)" if removed_points else ""),
             "time": f"{time.time() - t0:.0f} s"}
-    if len(lost_ids) - back:
+    if job.settings.get("remove_only"):
+        info["dropped"] = f"{len(lost_ids)} removed"
+    elif len(lost_ids) - back:
         info["_left"] = f"{len(lost_ids) - back} dropped frames could not be registered again (left out)"
     common = dict(model="sparse/0", image_root=image_root, coords=cams.get("coords"))
     outputs = {

@@ -12,8 +12,8 @@ import numpy as np
 
 from ..core import arrays
 from ..core import coords as CO
-from ..core.sfm import (auto_upright, camera_jumps, capture_groups, marker_sides, parse_ids, scene_size,
-                        tag_frame)
+from ..core.sfm import (auto_upright, camera_jumps, capture_groups, format_ranges, marker_sides, parse_ids,
+                        parse_ranges, scene_size, tag_frame)
 from .. import engine
 from ..engine import NodeError
 from .base import SplattingNode, on_change
@@ -90,6 +90,99 @@ class SplattingFindLostCamerasNode(SplattingNode, bpy.types.Node):
         return outs, info
 
 
+class SplattingPickCamerasNode(SplattingNode, bpy.types.Node):
+    """Frames picked by hand, as a Selection on the Cameras: typed frame numbers (the Viewer's Item numbers), or
+    added from the 3D view (frustums selected in Edit Mode, or the frame Look Through Camera shows). Feed it to
+    Register Images to register those frames again or remove them"""
+
+    bl_idname = "SplattingPickCamerasNode"
+    bl_label = "Pick Cameras"
+    bl_icon = "RESTRICT_SELECT_OFF"
+
+    kind = "LIGHT"
+    node_type = "pick_cameras"
+    node_version = 1
+    inputs_def = (("cameras", "Cameras", "cameras", False),)
+    input_tips = {"cameras": "The Cameras to pick from (frame numbers count in their order, as the Viewer's Item)"}
+    outputs_def = (("selection", "Selection", "array"),)
+    output_tips = {"selection": "True on the picked frames: into Register Images' Selection, or Boolean Math with "
+                                "Find Lost Cameras' measures"}
+    required_inputs = ("cameras",)
+    hashed_props = ("frames",)
+
+    frames: bpy.props.StringProperty(
+        name="Frames", default="", update=on_change,
+        description="Frame numbers and ranges, e.g. \"12, 40-55\" (the Viewer's Item numbers with only these "
+                    "Cameras linked)")
+
+    def compute(self, inputs, values):
+        cams = inputs["cameras"]
+        names = load_cameras(cams)["names"]
+        try:
+            picks = parse_ranges(self.frames)
+        except ValueError as e:
+            raise NodeError(str(e)) from e
+        over = [k for k in picks if k >= len(names)]
+        if over:
+            raise NodeError(f"frame {over[0]} is past the last one ({len(names) - 1})")
+        sel = np.zeros(len(names), bool)
+        sel[picks] = True
+        groups = capture_groups(names)
+        outs = {"selection": arrays.make(cams["hash"], [dict(id=c) for c, _s, _e in groups],
+                                         [sel[a:b] for _c, a, b in groups])}
+        shown = ", ".join(str(names[k]) for k in picks[:3]) + (" …" if len(picks) > 3 else "")
+        return outs, {"picked": f"{len(picks)} of {len(names):,} frames" + (f": {shown}" if picks else "")}
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "frames")
+        row = layout.row(align=True)
+        for source, text, icon in (("FRUSTUMS", "Selected Frustums", "EDITMODE_HLT"),
+                                   ("SHOWN", "Shown Frame", "OUTLINER_OB_CAMERA")):
+            op = row.operator("splatting.pick_cameras_add", text=text, icon=icon)
+            op.tree, op.node, op.source = self.id_data.name, self.name, source
+
+
+class SPLATTING_OT_pick_cameras_add(bpy.types.Operator):
+    """Add frames picked in the 3D view to this Pick Cameras node"""
+
+    bl_idname = "splatting.pick_cameras_add"
+    bl_label = "Add Picked Frames"
+    bl_options = {"REGISTER", "UNDO"}
+
+    tree: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    node: bpy.props.StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+    source: bpy.props.EnumProperty(
+        items=[("FRUSTUMS", "Selected Frustums", "Frustums with a selected vertex in a Viewer's frustum mesh (Tab "
+                                                  "into Edit Mode on it and select them)"),
+               ("SHOWN", "Shown Frame", "The frame a Viewer's Look Through Camera shows")],
+        options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, props):
+        return {"FRUSTUMS": "Add the frustums selected in Edit Mode on a Viewer's frustum mesh of these Cameras",
+                "SHOWN": "Add the frame a Viewer's Look Through Camera shows"}.get(props.source, cls.__doc__)
+
+    def execute(self, context):
+        from .. import scene3d
+
+        tree = bpy.data.node_groups.get(self.tree)
+        node = tree.nodes.get(self.node) if tree else None
+        cams = (engine.result(node).inputs or {}).get("cameras") if node else None
+        if not cams or not cams.get("ready"):
+            self.report({"WARNING"}, "connect baked Cameras first")
+            return {"CANCELLED"}
+        new = scene3d.picked_frames(cams, self.source)
+        if not new:
+            self.report({"WARNING"}, "nothing picked: show these Cameras in a Viewer, then " +
+                        ("select frustums in Edit Mode" if self.source == "FRUSTUMS" else "turn on Look Through Camera"))
+            return {"CANCELLED"}
+        try:
+            old = parse_ranges(node.frames)
+        except ValueError:
+            old = []
+        node.frames = format_ranges(old + new)
+        self.report({"INFO"}, f"added {len(set(new) - set(old))} frames")
+        return {"FINISHED"}
 
 
 def selected_names(cams: dict, sel: dict) -> list[str]:
@@ -132,20 +225,38 @@ class SplattingRegisterImagesNode(SplattingNode, bpy.types.Node):
     outputs_def = (("cameras", "Cameras", "cameras"), ("points", "Points", "points"))
     output_tips = {"cameras": "The model with the frames registered again (dropped ones that failed are left out)",
                    "points": "Its points, with the new frames' points triangulated"}
-    required_inputs = ("database", "cameras")
-    hashed_props = ("relaxed",)
+    required_inputs = ("cameras",)
+    hashed_props = ("relaxed", "remove_only")
 
     relaxed: bpy.props.BoolProperty(
         name="Accept Harder Frames", default=False, update=on_change,
         description="Register frames with fewer pose inliers (15, ratio 0.15): more frames back, a few more wrong")
+    remove_only: bpy.props.BoolProperty(
+        name="Only Remove", default=False, update=on_change,
+        description="Remove the selected frames from the model and register nothing (no Database needed): their "
+                    "observations go, points left with fewer than 2 views go too")
+
+    def hashed_settings(self, values):
+        out = super().hashed_settings(values)
+        if self.remove_only:
+            out.pop("relaxed", None)
+        else:
+            out.pop("remove_only", None)  # older bakes stay valid
+        return out
 
     def convert_inputs(self, inputs):
-        cams, pts, db = inputs["cameras"], inputs.get("points"), inputs["database"]
+        cams, pts, db = inputs["cameras"], inputs.get("points"), inputs.get("database")
+        if not self.remove_only and not db:
+            raise NodeError("connect Database (or turn on Only Remove)")
+        if self.remove_only and not inputs.get("selection"):
+            raise NodeError("connect a Selection of the frames to remove")
+        if self.remove_only:
+            inputs = {k: v for k, v in inputs.items() if k != "database"}  # not needed: no rebake when it changes
         if cams.get("ready") and pts and pts.get("ready") and not CO.same_model(cams, pts):
             raise NodeError("the Points come from another model than the Cameras")
         if pts and pts.get("bake_dir") and cams.get("bake_dir") and pts.get("bake_dir") != cams.get("bake_dir"):
             raise NodeError("connect the Points of the same node as the Cameras (optionally through Filter Points)")
-        if db.get("ready") and not db.get("matched"):
+        if db and db.get("ready") and not db.get("matched"):
             raise NodeError("the database has no matches: connect Match's database")
         return inputs
 
@@ -155,11 +266,15 @@ class SplattingRegisterImagesNode(SplattingNode, bpy.types.Node):
 
     def preview(self, inputs, values):
         n = len(self.job_plan(inputs, values)["drop"])
-        return {"plan": f"drop and register again {n} of {int(inputs['cameras'].get('n', 0))} frames"
-                        + ", plus frames no model has"}
+        total = int(inputs['cameras'].get('n', 0))
+        if self.remove_only:
+            return {"plan": f"remove {n} of {total} frames"}
+        return {"plan": f"drop and register again {n} of {total} frames, plus frames no model has"}
 
     def draw_settings(self, context, layout):
-        layout.prop(self, "relaxed")
+        layout.prop(self, "remove_only")
+        if not self.remove_only:
+            layout.prop(self, "relaxed")
 
 
 ARUCO_DICTS = ["DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_5X5_50", "DICT_5X5_100", "DICT_5X5_250",
@@ -467,5 +582,6 @@ def on_depsgraph_update(scene, depsgraph):
             return
 
 
-CLASSES = [SplattingFindLostCamerasNode, SplattingRegisterImagesNode, SplattingDetectMarkersNode, SplattingAlignNode,
+CLASSES = [SplattingFindLostCamerasNode, SplattingPickCamerasNode, SPLATTING_OT_pick_cameras_add,
+           SplattingRegisterImagesNode, SplattingDetectMarkersNode, SplattingAlignNode,
            SplattingScaleNode, SPLATTING_OT_place_empty]

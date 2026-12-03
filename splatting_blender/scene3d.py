@@ -131,6 +131,7 @@ def look_through(name: str, h: dict, k: int):
     extent = spread(z["C"]) * s
     cam.clip_start, cam.clip_end = 1e-3 * extent, 100 * extent
     _orient(obj, h, m)
+    obj["splatting_cameras"], obj["splatting_frame"] = cameras_file(h), int(k)
     path = Path(h.get("image_root") or "") / str(z["names"][k])
     img = bpy.data.images.get(name)
     if img is None:
@@ -192,7 +193,31 @@ def show_cameras(name: str, h: dict, scale: float = 1.0):
     obj = _replace(name, mesh)
     _orient(obj, h)
     obj["splatting_hash"] = h.get("hash", "")
+    obj["splatting_cameras"] = cameras_file(h)
     return obj
+
+
+def cameras_file(h: dict) -> str:
+    """The Cameras' file: the same for every Align / Scale of one model, so frame numbers match."""
+    return str(Path(h.get("bake_dir") or "") / h["file"])
+
+
+def picked_frames(h: dict, source: str) -> list[int]:
+    """Frame numbers of these Cameras picked in the 3D view. source "FRUSTUMS": frustums with a selected vertex
+    in the Viewer's frustum meshes (Edit Mode selection); "SHOWN": the frames Look Through Camera shows."""
+    path, out = cameras_file(h), set()
+    for obj in bpy.data.objects:
+        if obj.get("splatting_cameras") != path:
+            continue
+        if source == "SHOWN" and obj.type == "CAMERA" and "splatting_frame" in obj:
+            out.add(int(obj["splatting_frame"]))
+        elif source == "FRUSTUMS" and obj.type == "MESH":
+            if obj.mode == "EDIT":
+                obj.update_from_editmode()
+            sel = np.zeros(len(obj.data.vertices), bool)
+            obj.data.vertices.foreach_get("select", sel)
+            out.update((np.flatnonzero(sel) // 5).tolist())  # 5 vertices per frustum
+    return sorted(out)
 
 
 def _points_material():
@@ -413,6 +438,8 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
         obj = bpy.data.objects.get(obj_name)
         if obj is not None and obj.get("splatting_hash") == sig:
             _orient(obj, h)  # same data: only put it back where the Viewer shows it
+            if h["type"] == "cameras":
+                obj["splatting_cameras"] = cameras_file(h)
             continue
         if h["type"] == "cameras":
             obj = show_cameras(obj_name, h)

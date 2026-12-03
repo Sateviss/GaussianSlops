@@ -247,3 +247,13 @@ def test_tag_frame_and_upright():
     assert out["aliases"] == ["p1"] and "hash" not in out and out["coords"]["root"] == "r"
     assert scale_of(np.asarray(out["coords"]["matrix"])) == pytest.approx(2.0)
     assert np.allclose(DISPLAY_UNALIGNED[:3, :3] @ [0, -1, 0], [0, 0, 1])
+
+
+def test_frame_ranges():
+    from core.sfm import format_ranges, parse_ranges
+
+    assert parse_ranges("12, 40-43 7") == [7, 12, 40, 41, 42, 43]
+    assert parse_ranges("5-3, 4") == [3, 4, 5] and parse_ranges("") == []
+    assert format_ranges([43, 7, 12, 40, 41, 42]) == "7, 12, 40-43" and format_ranges([]) == ""
+    with pytest.raises(ValueError):
+        parse_ranges("3, x")

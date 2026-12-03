@@ -621,6 +621,27 @@ if s["Mapper"] == "baked":
             moved = max(float(np.abs(z1["C"][a] - z0["C"][b]).max()) for a, b in kept)
             check(len(kept) >= cams["n"] - n_drop - 1 and moved < 1e-9, f"kept frames keep their poses (max move {moved:.2e})")
 
+        # Pick Cameras (typed frames) → Register Images, Only Remove: those frames leave, nothing else moves.
+        pc = tree.nodes.new("SplattingPickCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], pc.inputs["cameras"])
+        pc.frames = "0-2, 5"
+        rm = tree.nodes.new("SplattingRegisterImagesNode")
+        rm.remove_only = True
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], rm.inputs["cameras"])
+        tree.links.new(pc.outputs["selection"], rm.inputs["selection"])
+        engine.bake(tree, rm.name)
+        runtime.run_until_idle(timeout=600)
+        r = engine.results(tree)
+        rr = r[rm.name].outputs.get("cameras", {})
+        check(r[pc.name].state == "ready" and r[rm.name].state == "baked" and rr.get("n") == cams["n"] - 4,
+              f"pick 4 frames + only remove: {r[pc.name].info} {r[rm.name].state} {r[rm.name].error} {r[rm.name].info}")
+        if rr.get("n"):
+            z0, z2 = scene3d.load_npz(cams), scene3d.load_npz(rr)
+            gone = {str(z0["names"][k]) for k in (0, 1, 2, 5)}
+            check(not gone & {str(nm) for nm in z2["names"]}, "the picked frames are gone")
+        pc.frames = "0, x"
+        check(engine.results(tree)[pc.name].state == "error", "Pick Cameras rejects a bad frame list")
+
         # Detect Markers → Scale (printed size) → Align (a marker); Distance to Cameras follows the scale.
         dm = tree.nodes.new("SplattingDetectMarkersNode")
         tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dm.inputs["cameras"])

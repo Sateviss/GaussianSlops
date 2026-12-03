@@ -138,3 +138,28 @@ def marker_sides(corners: np.ndarray) -> np.ndarray:
 def parse_ids(text: str) -> list[int]:
     """"3, 7 12" → [3, 7, 12]."""
     return [int(t) for t in text.replace(",", " ").split() if t.strip().lstrip("-").isdigit()]
+
+
+def parse_ranges(text: str) -> list[int]:
+    """"12, 40-43 7" → [7, 12, 40, 41, 42, 43] (sorted, unique). Raises ValueError on anything else."""
+    out = set()
+    for tok in text.replace(",", " ").split():
+        a, sep, b = tok.partition("-")
+        if not a.isdigit() or (sep and not b.isdigit()):
+            raise ValueError(f"not a number or range: {tok!r}")
+        lo, hi = int(a), int(b) if sep else int(a)
+        out.update(range(min(lo, hi), max(lo, hi) + 1))
+    return sorted(out)
+
+
+def format_ranges(numbers) -> str:
+    """[7, 12, 40, 41, 42, 43] → "7, 12, 40-43"."""
+    nums = sorted(set(int(n) for n in numbers))
+    parts, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        parts.append(str(nums[i]) if i == j else f"{nums[i]}-{nums[j]}")
+        i = j + 1
+    return ", ".join(parts)
