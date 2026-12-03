@@ -1,11 +1,12 @@
 """Viewer objects in the 3D viewport (BLENDER_PLAN.md §7 Utility, §8): Cameras → one mesh of frustums, Points →
-a native PointCloud object carrying every per-point value as an attribute. Filtered Points show the kept points,
-and the removed ones in red (attribute "removed"); Arrays linked to the same Viewer and measured on the Points
-become attributes too, and one of them can colour the points (blue → yellow over its 1st–99th percentile).
+a native PointCloud object carrying every per-point value as an attribute. Filtered Points show only the points they
+keep. Colour: the points' own, or Set Point Colour's (`colour` in the handle), or one of the Arrays linked to the
+same Viewer and measured on the Points (blue → yellow over its 1st–99th percentile); those Arrays are attributes too.
 
-Objects live in the "Splatting Viewer" collection, one per viewer link, named "<viewer>: <source>", and are
-rebuilt only when the handle's hash changes. Sizes come from the 1st–99th percentile of the camera spread, never
-min/max (the global mapper places a few frames far away). An unaligned COLMAP model has no "up"; the viewer turns
+Objects live in the "Splatting Viewer" collection, one per viewer link, named "<viewer>: <source>". They are
+rebuilt when the handle's hash changes and put back in place (transform, visibility) on every refresh: the Viewer
+owns them. Sizes come from the 1st–99th percentile of the camera spread, never min/max (the global mapper places a
+few frames far away). An unaligned COLMAP model has no "up"; the viewer turns
 it so COLMAP's −Y (the first frames' up) points to Blender's +Z, as a display convention only.
 """
 
@@ -20,7 +21,6 @@ from .core import arrays
 
 COLLECTION = "Splatting Viewer"
 MATERIAL = "Splatting Points"
-REMOVED_RGB = (0.9, 0.1, 0.1)
 # Viridis-like ramp: low → high.
 _RAMP = np.array([[0.267, 0.005, 0.329], [0.229, 0.322, 0.546], [0.128, 0.567, 0.551], [0.369, 0.789, 0.383],
                   [0.993, 0.906, 0.144]])
@@ -73,6 +73,19 @@ def _replace(name: str, data):
 
 
 def _orient(obj, h: dict) -> None:
+    """The object's placement is the Viewer's: parent, deltas and any move, turn or scale made by hand are reset,
+    and it is shown and in the viewer collection."""
+    obj.parent = None
+    obj.delta_location, obj.delta_rotation_euler, obj.delta_scale = (0, 0, 0), (0, 0, 0), (1, 1, 1)
+    obj.rotation_mode = "XYZ"
+    obj.hide_viewport = obj.hide_render = False
+    try:
+        obj.hide_set(False)
+    except RuntimeError:  # not in the view layer
+        pass
+    col = _collection()
+    if obj.name not in col.objects:
+        col.objects.link(obj)
     coords = h.get("coords") or {}
     m = np.asarray(coords.get("matrix", np.eye(4)), np.float64)
     if not coords.get("aligned"):
@@ -153,7 +166,7 @@ def point_arrays(h: dict, entries: list[tuple[str, dict]]) -> list[tuple[str, np
         if not arrays.is_array(a) or not a.get("ready"):
             continue
         try:
-            if a.get("domain") == h.get("hash"):
+            if a.get("domain") in (h.get("hash"), *h.get("aliases", [])):
                 v = arrays.load(a)[0]
                 if keep is not None:
                     full = np.full(len(keep), np.nan)
@@ -180,18 +193,13 @@ def keep_of(h: dict) -> np.ndarray | None:
 
 
 def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = None,
-                extra: list | None = None, colour_by: int = -1, show_removed: bool = True):
+                extra: list | None = None, colour_by: int = -1):
     """Native PointCloud: position, radius, colour "Col" and every other per-point value (error, views, the
-    linked Arrays `extra`, "removed"). `colour_by` = index into `extra` (-1: the points' own colours)."""
+    linked Arrays `extra`). `colour_by` = index into `extra` (-1: Set Point Colour's colour, else the points' own)."""
     z = load_npz(h)
     xyz_all = z["xyz"].astype(np.float32)
     keep = keep_of(h)
-    if keep is None or len(keep) != len(xyz_all):
-        order, removed = np.arange(len(xyz_all)), np.zeros(len(xyz_all), bool)
-    else:
-        gone = np.flatnonzero(~keep) if show_removed else np.zeros(0, np.int64)
-        order = np.concatenate([np.flatnonzero(keep), gone])
-        removed = np.arange(len(order)) >= int(keep.sum())
+    order = np.flatnonzero(keep) if keep is not None and len(keep) == len(xyz_all) else np.arange(len(xyz_all))
     xyz = xyz_all[order]
     n = len(xyz)
     ref = load_npz(cameras)["C"] if cameras else xyz
@@ -204,33 +212,31 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
     extra = extra or []
     if 0 <= colour_by < len(extra):
         rgb = ramp(extra[colour_by][1][order])
+    elif h.get("colour"):
+        rgb = np.tile(np.asarray(h["colour"][:3], np.float32), (n, 1))
     elif "rgb" in z:
         rgb = z["rgb"][order].astype(np.float32) / 255.0
     else:
         rgb = np.full((n, 3), 0.8)
-    rgb[removed] = REMOVED_RGB
     rgba = np.concatenate([rgb.astype(np.float32), np.ones((n, 1), np.float32)], 1)
     col = pc.attributes.new("Col", "BYTE_COLOR", "POINT")
     col.data.foreach_set("color_srgb", rgba.ravel())
     for key, arr in [*z.items(), *extra]:
-        if key in ("xyz", "rgb", "ids", "radius", "Col", "removed") or arr.ndim != 1 or len(arr) != len(xyz_all):
+        if key in ("xyz", "rgb", "ids", "radius", "Col") or arr.ndim != 1 or len(arr) != len(xyz_all):
             continue
         kind = "INT" if np.issubdtype(arr.dtype, np.integer) else "FLOAT"
         a = pc.attributes.get(key) or pc.attributes.new(key, kind, "POINT")
         a.data.foreach_set("value", arr[order].astype(np.int32 if kind == "INT" else np.float32))
-    if removed.any():
-        a = pc.attributes.new("removed", "BOOLEAN", "POINT")
-        a.data.foreach_set("value", removed)
     pc.materials.append(_points_material())
     obj = _replace(name, pc)
     _orient(obj, h)
     return obj
 
 
-def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False,
-         show_removed: bool = True) -> list[str]:
+def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False) -> list[str]:
     """Build/refresh the 3D objects of a viewer's links; remove its objects for links that are gone. Returns the
-    object names. `colour_by_array`: colour points by the first linked Array measured on them."""
+    object names. Every call resets each object's placement and visibility; the data is rebuilt when its inputs
+    or the colour setting change. `colour_by_array`: colour points by the first linked Array measured on them."""
     cams = next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
     keep = []
     for name, h in entries:
@@ -240,15 +246,15 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
         keep.append(obj_name)
         extra = point_arrays(h, entries) if h["type"] == "points" else []
         sig = "|".join([h.get("hash", ""), *(a.get("hash", "") for _n, a in entries if arrays.is_array(a))]
-                       + ([f"c{int(colour_by_array)}r{int(show_removed)}"] if h["type"] == "points" else []))
+                       + ([f"c{int(colour_by_array)}"] if h["type"] == "points" else []))
         obj = bpy.data.objects.get(obj_name)
         if obj is not None and obj.get("splatting_hash") == sig:
+            _orient(obj, h)  # same data: only put it back where the Viewer shows it
             continue
         if h["type"] == "cameras":
             obj = show_cameras(obj_name, h)
         else:
-            obj = show_points(obj_name, h, cameras=cams, extra=extra, colour_by=0 if colour_by_array else -1,
-                              show_removed=show_removed)
+            obj = show_points(obj_name, h, cameras=cams, extra=extra, colour_by=0 if colour_by_array else -1)
         obj["splatting_hash"] = sig
     for obj in list(bpy.data.objects):
         if obj.name.startswith(f"{prefix}: ") and obj.name not in keep and "splatting_hash" in obj:

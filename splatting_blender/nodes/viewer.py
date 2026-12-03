@@ -285,7 +285,7 @@ def refresh(node) -> str:
     """Show the node's current item. Returns its label (or a reason it can't)."""
     OVERLAY["lines"] = []
     entries = sources(node)
-    shown = scene3d.show(node.name, entries, node.colour_by_array, node.show_removed)
+    shown = scene3d.show(node.name, entries, node.colour_by_array)
     its = all_items(entries)
     if not its:
         if shown:
@@ -334,9 +334,6 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         name="Colour by Array", default=False, update=_on_index,
         description="Colour the points by the first Array linked here that was measured on them (blue = low, "
                     "yellow = high, over its 1st–99th percentile) instead of their own colours")
-    show_removed: bpy.props.BoolProperty(
-        name="Show Removed Points", default=True, update=_on_index,
-        description="Filtered Points: also show the points the filter removed, in red")
     follow_timeline: bpy.props.BoolProperty(name="Follow Timeline", default=False,
                                             description="Step through the items with the timeline: "
                                                         "item = current frame − scene start frame")
@@ -381,8 +378,6 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
                 what = "frames" if h["type"] == "cameras" else "points"
                 box.label(text=f"    {h.get('n', '?'):,} {what} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
                 if h["type"] == "points":
-                    if h.get("keep"):
-                        box.prop(self, "show_removed")
                     if scene3d.point_arrays(h, entries):
                         box.prop(self, "colour_by_array")
             elif arrays.is_array(h):

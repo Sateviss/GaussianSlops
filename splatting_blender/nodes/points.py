@@ -9,7 +9,7 @@ import numpy as np
 
 from ..core import arrays
 from ..engine import NodeError
-from .base import SplattingNode
+from .base import SplattingNode, on_change
 
 
 def keep_mask(h: dict) -> np.ndarray | None:
@@ -21,6 +21,12 @@ def keep_mask(h: dict) -> np.ndarray | None:
         return arrays.load(k)[0].astype(bool)
     except arrays.ArrayError as e:
         raise NodeError(f"can't read the kept points: {e}") from e
+
+
+def same_points(h: dict) -> list[str]:
+    """Hashes Arrays on these exact points may carry: their own, and those of the Points they were repainted from
+    (Set Point Colour)."""
+    return [h.get("hash"), *h.get("aliases", [])]
 
 
 class SplattingPointMetricsNode(SplattingNode, bpy.types.Node):
@@ -78,7 +84,7 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
 
     def compute(self, inputs, values):
         pts, sel = inputs["points"], inputs["selection"]
-        if sel.get("domain") != pts["hash"]:
+        if sel.get("domain") not in same_points(pts):
             raise NodeError("Selection must be an Array on these Points (measured on the Points linked here)")
         try:
             a = arrays.load(sel)[0]
@@ -96,7 +102,7 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
             keep[before] = a
         n0 = int(pts.get("n") or len(a))
         tag = hashlib.sha1(f"{pts['hash']}|{sel.get('hash')}".encode()).hexdigest()[:16]
-        out = {k: v for k, v in pts.items() if k not in ("hash", "ready", "domain")}
+        out = {k: v for k, v in pts.items() if k not in ("hash", "ready", "domain", "aliases")}
         src = pts.get("source", pts["hash"])  # the unfiltered Points the mask runs over
         out.update(n=int(keep.sum()), source=src,
                    keep=dict(type="array", domain=src, dtype="bool", hash=f"keep_{tag}",
@@ -105,4 +111,37 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
                                          f"({a.mean() if len(a) else 0:.0%})"}
 
 
-CLASSES = [SplattingPointMetricsNode, SplattingFilterPointsNode]
+class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
+    """Show these points in one colour in the Viewer (e.g. the points a filter removes: Boolean Math Not on the
+    Selection → Filter Points → Set Point Colour). The points themselves are unchanged"""
+
+    bl_idname = "SplattingSetPointColourNode"
+    bl_label = "Set Point Colour"
+    bl_icon = "COLOR"
+
+    kind = "LIGHT"
+    node_type = "set_point_colour"
+    node_version = 1
+    inputs_def = (("points", "Points", "points", False),)
+    input_tips = {"points": "The points to colour"}
+    outputs_def = (("points", "Points", "points"),)
+    output_tips = {"points": "The same points, shown in the Colour by the Viewer. Arrays measured on the input "
+                             "Points still fit them"}
+    required_inputs = ("points",)
+    hashed_props = ("colour",)
+
+    colour: bpy.props.FloatVectorProperty(name="Colour", subtype="COLOR", size=3, min=0.0, max=1.0,
+                                          default=(0.9, 0.1, 0.1), update=on_change,
+                                          description="Colour of every point in the Viewer")
+
+    def compute(self, inputs, values):
+        pts = inputs["points"]
+        out = {k: v for k, v in pts.items() if k not in ("hash", "ready", "domain")}
+        out.update(colour=[round(float(c), 4) for c in self.colour], aliases=same_points(pts))
+        return {"points": out}, {}
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "colour", text="")
+
+
+CLASSES = [SplattingPointMetricsNode, SplattingFilterPointsNode, SplattingSetPointColourNode]

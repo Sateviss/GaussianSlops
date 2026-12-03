@@ -342,7 +342,8 @@ if s["Mapper"] == "baked":
     label = V.refresh(v3)
     img = bpy.data.images.get("Splatting Viewer")
     check(label == "matches" and img is not None and "matches.png" in img.filepath, f"match plot shown: {label}")
-    # Point Metrics → Compare (error ≤ 1 px) → Filter Points → Viewer: kept points plus the removed ones in red;
+    # Point Metrics → Compare (error ≤ 1 px) → Filter Points → Viewer: only the kept points; Not → Filter Points →
+    # Set Point Colour shows the removed ones as their own cloud, in one colour;
     # Point Metrics again on the filtered points gives the same errors for the kept points.
     import numpy as np
 
@@ -376,16 +377,52 @@ if s["Mapper"] == "baked":
         tree.links.new(pm.outputs["angle"], vf.inputs["data"])
         vf.colour_by_array = True
         V.refresh(vf)
-        obj = next((o for o in bpy.data.objects if o.name.startswith(f"{vf.name}: ") and o.type == "POINTCLOUD"), None)
-        removed = obj.data.attributes.get("removed") if obj else None
-        n_removed = sum(v.value for v in removed.data) if removed else 0
-        check(obj is not None and len(obj.data.points) == len(e) and n_removed == len(e) - want
+        clouds = lambda: {o.name: o for o in bpy.data.objects if o.name.startswith(f"{vf.name}: ") and o.type == "POINTCLOUD"}  # noqa: E731
+        obj = next(iter(clouds().values()), None)
+        check(obj is not None and len(obj.data.points) == want
               and any(a.name.endswith("Triangulation Angle") for a in obj.data.attributes),
-              f"viewer: {len(obj.data.points) if obj else None} points, {n_removed} removed, attributes "
+              f"viewer: {len(obj.data.points) if obj else None} points (want {want}), attributes "
               f"{[a.name for a in obj.data.attributes] if obj else None}")
-        vf.show_removed = False
-        obj = bpy.data.objects.get(obj.name) if obj else None
-        check(obj is not None and len(obj.data.points) == want, "Show Removed off: only the kept points")
+        inv = tree.nodes.new("SplattingBooleanMathNode")
+        inv.operation = "NOT"
+        tree.links.new(cmp_.outputs["value"], next(s for s in inv.inputs if s.identifier == "a"))
+        fp_out = tree.nodes.new("SplattingFilterPointsNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], fp_out.inputs["points"])
+        tree.links.new(inv.outputs["value"], fp_out.inputs["selection"])
+        paint = tree.nodes.new("SplattingSetPointColourNode")
+        paint.colour = (1.0, 0.0, 0.0)
+        tree.links.new(fp_out.outputs["points"], paint.inputs["points"])
+        tree.links.new(paint.outputs["points"], vf.inputs["data"])
+        vf.colour_by_array = False
+        V.refresh(vf)
+        red = next((o for n, o in clouds().items() if paint.name in n), None)
+        col = np.zeros(len(red.data.points) * 4, np.float32) if red else np.zeros(4)
+        if red:
+            red.data.attributes["Col"].data.foreach_get("color_srgb", col)
+        check(red is not None and len(red.data.points) == len(e) - want and np.allclose(col.reshape(-1, 4)[:, :3], [1, 0, 0], atol=0.01)
+              and len(clouds()) == 2, f"removed points as their own red cloud: {list(clouds())}")
+        # A refresh puts objects moved or hidden by hand back where the Viewer shows them, data kept.
+        if red:
+            m0, data0 = red.matrix_world.copy(), red.data
+            red.location.x += 5
+            red.hide_viewport = True
+            V.refresh(vf)
+            check(all(abs(a - b) < 1e-6 for ra, rb in zip(red.matrix_world, m0) for a, b in zip(ra, rb)),
+                  "a moved viewer object goes back on refresh")
+            check(not red.hide_viewport and red.data == data0, "shown again, same data")
+        r = engine.results(tree)
+        check(r[paint.name].state == "ready" and r[fp_out.name].outputs["points"]["n"] == len(e) - want,
+              f"Set Point Colour: {r[paint.name].state} {r[paint.name].error}")
+        # A Selection measured before a repaint still fits the repainted points.
+        paint2 = tree.nodes.new("SplattingSetPointColourNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], paint2.inputs["points"])
+        fp_paint = tree.nodes.new("SplattingFilterPointsNode")
+        tree.links.new(paint2.outputs["points"], fp_paint.inputs["points"])
+        tree.links.new(cmp_.outputs["value"], fp_paint.inputs["selection"])
+        r = engine.results(tree)
+        check(r[fp_paint.name].state == "ready" and r[fp_paint.name].outputs["points"]["n"] == want
+              and r[fp_paint.name].outputs["points"].get("colour"),
+              f"filter after a repaint: {r[fp_paint.name].state} {r[fp_paint.name].error}")
         pm2 = tree.nodes.new("SplattingPointMetricsNode")
         tree.links.new(fp.outputs["points"], pm2.inputs["points"])
         engine.bake(tree, pm2.name)

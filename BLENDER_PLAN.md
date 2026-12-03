@@ -313,7 +313,7 @@ Use separate chains when captures need different settings (e.g. a different fps)
 | Detect markers | B | Frames → Markers | ArUco (`DICT_6X6_250` default). Ref: `detect_aruco`, `detect_markers` |
 | Align | L, O | Cameras (+ Points) + empty **or** Markers (+ tag picks) → Cameras (+ Points) | gizmo empty, or 1 tag = its axes, several = plane through them. Ref: `auto_upright`, `triangulate_corners`, `tag_frame` |
 | Scale from markers | L | Cameras + Markers + tag size → Cameras (+ Points) | average measured side = printed size (70 mm default). Ref: `marker_sides` |
-| *Measures + Filter* | Li / B | Points (+ …) → Array(s); Points + Selection → Points | measure nodes output Arrays; Compare / Boolean Math build the Selection instantly; Filter keeps it; removed points previewed red; info line "kept N of M". See Filters below |
+| *Measures + Filter* | Li / B | Points (+ …) → Array(s); Points + Selection → Points | measure nodes output Arrays; Compare / Boolean Math build the Selection instantly; Filter keeps it (its output holds only the kept points; to see the removed ones, Boolean Math Not → a second Filter → Set Point Colour into the same Viewer); info line "kept N of M". See Filters below |
 | Mirrors | L, O | plane collection + Cameras + Points → Planes | **Snap to wall** button (SVD fit to points around the edge, ref `snap_mirror`); normal turned to the reflecting side from the cameras (`orient_mirror`) |
 | Shapes | L, O | collection of boxes / ellipsoids / cylinders → Shapes | |
 | Crop points | Li | Points + Shapes → Points | removes points inside. Ref: `inside_cutouts` |
@@ -338,7 +338,8 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 
 | Filter | In → Out | Notes |
 |---|---|---|
-| Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Metrics) honour the mask. The Viewer shows the kept points and the removed ones in red (Show Removed Points), and Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
+| Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Metrics) honour the mask. The Viewer shows only the kept points, with Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
+| Set Point Colour (Li) | Points → Points | one colour for every point in the Viewer (`colour` in the handle; Colour by Array wins). The same points: Arrays and Selections measured on the input still fit (`aliases`), and a later Filter keeps the colour |
 | Filter Splats | Splats + Selection → Splats | |
 | Select Cameras | Cameras + Selection (or the node's own capture / every N-th / time-range options) → Cameras | |
 
