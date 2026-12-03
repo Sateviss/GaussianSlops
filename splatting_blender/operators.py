@@ -197,13 +197,15 @@ class SPLATTING_OT_viewer_show(_NodeOp, bpy.types.Operator):
 
 
 class SPLATTING_OT_new_tree(bpy.types.Operator):
-    """New Splatting tree: Media → Frame Scores → Pick Frames → Combine Frames (+ the Media's photos) → Viewer"""
+    """New Splatting tree: Media → Frame Scores → Pick Frames → Combine Frames (+ the Media's photos) → Attach
+    Intrinsics → Features → Match → Global Mapper, with Viewers for the frames and the model"""
 
     bl_idname = "splatting.new_tree"
-    bl_label = "New Frames Tree"
+    bl_label = "New Scene Tree"
 
     def execute(self, context):
         tree = build_frames_tree("Splatting")
+        add_sparse(tree)
         space = context.space_data
         if space and space.type == "NODE_EDITOR":
             space.tree_type = engine.TREE_IDNAME
@@ -249,6 +251,27 @@ def build_frames_tree(name: str, media_path: str = "", folder: bool = False, blu
     for a, out_id, b, in_id in links:
         tree.links.new(nodes[a].outputs[out_id], nodes[b].inputs[in_id])
     return tree
+
+
+def add_sparse(tree, mapper: str = "SplattingGlobalMapperNode"):
+    """After Combine Frames: Attach Intrinsics → Features → Match → mapper → a Viewer showing its cameras and
+    points in the 3D viewport."""
+    spec = {"Attach Intrinsics": ("SplattingAttachIntrinsicsNode", (1840, -420)),
+            "Features": ("SplattingFeaturesNode", (2120, -420)), "Match": ("SplattingMatchNode", (2400, -420)),
+            "Mapper": (mapper, (2680, -420)), "Model Viewer": ("SplattingViewerNode", (2960, -420))}
+    nodes = {}
+    for label, (idn, loc) in spec.items():
+        n = tree.nodes.new(idn)
+        n.name = n.label = label
+        n.location = loc
+        nodes[label] = n
+    links = [(tree.nodes["Combine Frames"], "frames", "Attach Intrinsics", "frames"),
+             ("Attach Intrinsics", "frames", "Features", "frames"), ("Features", "database", "Match", "database"),
+             ("Match", "database", "Mapper", "database"), ("Mapper", "cameras", "Model Viewer", "data"),
+             ("Mapper", "points", "Model Viewer", "data")]
+    for a, out_id, b, in_id in links:
+        tree.links.new((nodes[a] if isinstance(a, str) else a).outputs[out_id], nodes[b].inputs[in_id])
+    return nodes
 
 
 _timer_on = False

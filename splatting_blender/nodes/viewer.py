@@ -4,7 +4,8 @@ The Data socket takes any number of links. Raster-like handles go to the Image E
 Frames → the images; Video Frames and Media → frames grabbed with ffmpeg; Arrays → one plot with a panel per
 array and group, stacked in link order, drawn by the worker's Python with matplotlib in the background
 (`python -m splatting_worker --plot`, cached per set of arrays); a single Array whose bake made plots shows
-those. Arrays and numbers are also summarised on the node. Cameras / Points / Splats come with their milestones.
+those. Arrays and numbers are also summarised on the node. Cameras and Points become objects in the 3D viewport
+(scene3d.py); a matched Database shows its match-matrix plot. Splats come with their milestone.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import bpy
 
 from .. import engine
 from .. import prefs as P
+from .. import scene3d
 from ..core import arrays
 from ..sockets import idname, shape_for
 from .base import SplattingNode
@@ -45,6 +47,8 @@ def items(h: dict | None) -> list[tuple[str, str, object]]:
         out = [(g["id"], "file", _root(h, g) / g["plot"]) for g in h.get("groups", []) if g.get("plot")]
         if not out and h.get("groups"):
             out = [("plot", "plot", [("", h)])]
+    elif t == "database" and h.get("plot"):
+        out = [("matches", "file", _root(h, h) / h["plot"])]
     elif t == "video_frames":
         for c in h.get("captures", []):
             dur = float(c.get("probe", {}).get("duration") or 0)
@@ -197,8 +201,11 @@ def plot_status() -> tuple[str, str] | None:
 def refresh(node) -> str:
     """Show the node's current item. Returns its label (or a reason it can't)."""
     entries = sources(node)
+    shown = scene3d.show(node.name, entries)
     its = all_items(entries)
     if not its:
+        if shown:
+            return f"in the 3D viewport: {', '.join(shown)}"
         return "input not baked yet" if any(not h.get("ready") for _n, h in entries) else "nothing to show"
     label, kind, payload = its[max(0, min(node.index, len(its) - 1))]
     if kind == "plot":
@@ -218,7 +225,7 @@ def _on_index(self, context):
 
 
 class SplattingViewerNode(SplattingNode, bpy.types.Node):
-    """Show the connected data: images in the Image Editor"""
+    """Show the connected data: images and plots in the Image Editor, cameras and points in the 3D viewport"""
 
     bl_idname = "SplattingViewerNode"
     bl_label = "Viewer"
@@ -272,6 +279,9 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             if not h.get("ready"):
                 box.label(text="    not baked yet", icon="TIME")
                 waiting = True
+            elif h.get("type") in ("cameras", "points"):
+                what = "frames" if h["type"] == "cameras" else "points"
+                box.label(text=f"    {h.get('n', '?'):,} {what} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
             elif arrays.is_array(h):
                 try:
                     rows = arrays.summary_rows(h)

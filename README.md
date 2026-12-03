@@ -26,7 +26,8 @@ Milestones from the plan (§10):
 - [x] **Arrays**: one number per element of a domain (Sharpness per decoded frame); the math nodes work on them per element (diamond sockets), Rolling Statistic over neighbours; arrays of different data refuse to mix. The blur test is built from them (Sharpness ≥ 0.6 × Rolling Median → Pick Frames' Selection).
 - [x] **Viewer plots and Transform Frames**: the Viewer takes any number of links and plots Arrays with matplotlib (in the worker's Python, in the background), stacked one panel per array; Transform Frames crops, flips, rotates in quarter turns and scales frames (baked JPEGs).
 - [x] **gsplat CUDA kernels on Windows**: gsplat 1.6.0 from the commit of gsplat PR #1055 (CUDA 13 + MSVC fixes, unmerged upstream), built by `tools/build_gsplat.ps1`; `tests/test_gsplat.py` renders and backpropagates on the GPU. The 1.5.3 release fails to link with torch 2.15 + CUDA 13.5 + MSVC 14.52 (LNK2001 on its explicitly instantiated `launch_*` templates).
-- [ ] M2 SfM · M3 model editing · M4 rasters & masks · M5 dense · M6 splats · M7 polish · M8 4D points · M9 4D splats
+- [x] **M2 SfM, first part**: Attach Intrinsics (camera model + start focal per chain) → Features (COLMAP `feature_extractor`, one call and one camera per capture, DSP-SIFT on by default) → Match (copy of the database; COLMAP's sequential + loop detection, exhaustive or vocab-tree matcher; match-matrix plot) → Global Mapper or Incremental Mapper (largest model kept, health numbers on the node: registered share, reprojection error, track length, focal per capture vs its start). The Viewer shows Cameras as frustums and Points as a native point cloud in the 3D viewport. Still to come in M2: Detect EXIF, pair nodes, a Model Stats node.
+- [ ] M2 rest · M3 model editing · M4 rasters & masks · M5 dense · M6 splats · M7 polish · M8 4D points · M9 4D splats
 
 ## Setup (Windows)
 
@@ -54,10 +55,13 @@ Paths left empty in the preferences are found on PATH, then in this checkout's `
 
 Save the `.blend` in the scene folder (bakes go to `<scene>/bakes/<node type>/<hash>/`), open a
 *Splatting* node editor, *Add → New Frames Tree* (or add nodes from the Add menu), pick the media on the
-Media node and press **Bake** on Pick Frames: everything upstream that is missing bakes first. The
+Media node and press **Bake** on Pick Frames or on the Mapper: everything upstream that is missing bakes first.
+COLMAP reads all frames from one folder: Features links each capture's frame folder into its bake (directory
+junctions on NTFS, symlinks elsewhere); on drives without links (exFAT, FAT) it copies the frames there once. The
 sidebar's *Splatting* tab lists running bakes with GPU/RAM numbers and finds orphaned bake folders.
 
-Headed demo on the sample scene (opens the window, builds the tree, starts the bake, stays open):
+Headed demo on the sample scene (opens the window, builds the tree, starts the bake, stays open; `--sparse` adds
+the COLMAP chain and a 3D viewport):
 
 ```powershell
 & "C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" sample\project.blend --python tools\demo.py -- sample\scene\<capture day>\<device>

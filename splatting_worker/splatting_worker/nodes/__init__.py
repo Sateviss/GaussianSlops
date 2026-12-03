@@ -1,3 +1,3 @@
 """Importing this package registers every node's worker entry point (runtime.NODES)."""
 
-from . import frames  # noqa: F401
+from . import frames, sfm  # noqa: F401

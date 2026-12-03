@@ -217,6 +217,58 @@ while V.poll_plots() and time.time() - t0 < 60:
 img = bpy.data.images.get("Splatting Viewer")
 check(img is not None and "plot_" in img.filepath and img.size[1] > 300, f"stacked plot shown: {tuple(img.size) if img else None}")
 
+# Sparse reconstruction: Attach Intrinsics → Features → Match → Global Mapper → Viewer (3D objects).
+import os  # noqa: E402
+
+from splatting_blender import scene3d  # noqa: E402
+from splatting_blender.operators import add_sparse  # noqa: E402
+
+sp = add_sparse(tree)
+sp["Attach Intrinsics"].inputs["focal_factor"].default_value = 0.7
+r = engine.results(tree)
+check(r["Attach Intrinsics"].state == "ready" and r["Features"].state == "missing", "sparse chain evaluates")
+print("   features preview:", r["Features"].info, flush=True)
+queued = engine.bake(tree, "Mapper")
+check(queued == ["Features", "Match", "Mapper"], f"sparse bake plan {queued}")
+t0 = time.time()
+runtime.run_until_idle(timeout=3600)
+print(f"sparse model in {time.time() - t0:.0f}s", flush=True)
+for j in engine.JOBS.jobs[-3:]:
+    print("   job", j.label, j.state, j.error, f"{(j.finished or time.time()) - (j.started or time.time()):.1f}s")
+r = engine.results(tree)
+s = {k: r[k].state for k in ("Features", "Match", "Mapper", "Model Viewer")}
+check(s == {"Features": "baked", "Match": "baked", "Mapper": "baked", "Model Viewer": "ready"}, f"sparse states {s}")
+for node_name in ("Features", "Match", "Mapper"):
+    for k, v in r[node_name].info.items():
+        print(f"   {node_name}: {k}: {v}")
+if s["Mapper"] == "baked":
+    cams, pts = r["Mapper"].outputs["cameras"], r["Mapper"].outputs["points"]
+    check(cams["n"] > 0.8 * n_frames and pts["n"] > 1000, f"model: {cams['n']} frames, {pts['n']} points")
+    feat_dir = Path(r["Features"].outputs["database"]["bake_dir"])
+    link = feat_dir / "images" / r["Features"].outputs["database"]["captures"][0]["id"]
+    linked = link.is_junction() or link.is_symlink()
+    check(linked or len(list(link.iterdir())) == len(frames["captures"][0]["names"]),
+          f"Features {'links' if linked else 'copies (no links on this drive)'} the frame folders: {link}")
+    match_dir = Path(r["Match"].outputs["database"]["bake_dir"])
+    check(os.path.getmtime(match_dir / "database.db") <= os.path.getmtime(match_dir / "result.json"),
+          "the mapper leaves Match's database unchanged")
+    names = scene3d.show("Model Viewer", V.sources(tree.nodes["Model Viewer"]))
+    objs = [bpy.data.objects.get(n) for n in names]
+    check(len(objs) == 2 and all(objs), f"model viewer objects {names}")
+    pc = next((o for o in objs if o and o.type == "POINTCLOUD"), None)
+    check(pc is not None and len(pc.data.points) == pts["n"], "point cloud has every point")
+    frusta = next((o for o in objs if o and o.type == "MESH"), None)
+    check(frusta is not None and len(frusta.data.vertices) == 5 * cams["n"], "one frustum per frame")
+    v3 = tree.nodes.new("SplattingViewerNode")
+    tree.links.new(tree.nodes["Match"].outputs["database"], v3.inputs["data"])
+    label = V.refresh(v3)
+    img = bpy.data.images.get("Splatting Viewer")
+    check(label == "matches" and img is not None and "matches.png" in img.filepath, f"match plot shown: {label}")
+    # Freeing Features removes its links, never the frames they point to.
+    first_frame = Path(frames["bake_dir"]) / frames["captures"][0]["dir"] / frames["captures"][0]["names"][0]
+    engine.free(tree, "Features")
+    check(not feat_dir.exists() and first_frame.is_file(), "free Features keeps the linked frames")
+
 # Cancel a running bake: partial folder stays, state is not baked.
 fps_socket.default_value = 3.0
 engine.bake(tree, "Pick Frames")

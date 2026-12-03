@@ -34,7 +34,7 @@ built-in options first; the user tests on their own captures (don't synthesize t
 | 5 | Settings storage | The **.blend is the source of truth** (node settings, mirror planes, cut-out shapes, masks). Each bake writes the settings it used next to its result for the worker. |
 | 6 | Files | **One .blend per scene**, saved in the scene folder. |
 | 7 | Mask space | Masks drawn on **undistorted frames** out of the box; raw-frame masks supported through the raster-space design (§6). |
-| 8 | Matching DB | Match **copies the database** from Features for every match setting (small), so Match is bakeable on its own. |
+| 8 | Matching DB | Match **copies the database** from Features for every match setting, so Match is bakeable on its own, and drops the descriptors from its copy afterwards (≈ 1 KB per keypoint, ≈ 7 GB for 7000 frames; the mappers need only keypoints and matches). |
 | 9 | Granularity | Fine-grained nodes (Features ≠ Match, Prompt depth ≠ fusion, score ≠ filter, …), see §7. |
 | 10 | Concurrency | One **GPU job at a time** in a queue; CPU-only jobs may run alongside. |
 | 11 | ArUco picking | A panel listing detected tags (checkbox + thumbnail); clicking one shows the frame in the Image Editor. |
@@ -285,15 +285,15 @@ Use separate chains when captures need different settings (e.g. a different fps)
 ### Sparse reconstruction (COLMAP binary)
 | Node | Kind | In → Out | Notes |
 |---|---|---|---|
-| Features | B | Frames (one link; Combine Frames joins captures) (+ Masks) → Database | `feature_extractor`, one camera per capture (intrinsics from Attach intrinsics). Reader options are per call, so differing intrinsics → one call per capture. Sliders: max image size, max features (8192); DSP-SIFT checkbox. Fresh DB per hash |
+| Features | B | Frames (one link; Combine Frames joins captures) (+ Masks) → Database | `feature_extractor`, **one call per capture** with `single_camera`, so each capture is exactly one camera with its own start intrinsics (Attach Intrinsics; reader options are per call). Image names `<capture id>/<frame>`: COLMAP reads one image root, which Features builds in its bake as directory junctions (Windows) / symlinks to each capture's frame folder, nothing copied; Match and the mappers use that root. Sliders: max image size (3200), max features (8192); DSP-SIFT checkbox (CPU only, on by default as in the notebooks). Fresh DB per hash |
 | Sequential pairs | Li | Frames → Pairs | within a capture; overlap must span ≥ 3 s of footage (warn) |
 | Vocab-tree pairs | B | Database → Pairs | loop detection / links between captures; COLMAP's vocab tree (auto-download URI). pycolmap 4.2.1 has `VocabTreePairGenerator` |
 | Exhaustive pairs | L | Frames (subset) → Pairs | e.g. only around a gap |
 | Spatial pairs | Li | Database/Cameras → Pairs | needs priors/poses |
 | Merge pairs | L | Pairs… → Pairs | union |
-| Match | B | Database + Pairs → Database (copy) | match + geometric verification of the listed pairs (`matches_importer` with a pairs file; pycolmap `match_image_pairs` / `ImportedPairingOptions`); info: match-graph PNG. Ref: `match_matrix` |
-| Global mapper | B | Database → Cameras + Points | default (> 1000 images: always; see §9) |
-| Incremental mapper | B | Database → Cameras + Points | `ba_global_function_tolerance = 1e-6` |
+| Match | B | Database (+ Pairs, later) → Database (copy) | COLMAP's own matchers: **Sequential** (overlap 20, quadratic, loop detection with the preferences' vocab tree URI, auto-downloaded; default), **Exhaustive**, **Vocab Tree** (N most similar frames); guided matching. A linked Pairs input (pair nodes, `matches_importer`) comes with the 4D "against scene" use. Info: verified pairs, frames matching nothing, weak links; plot: match matrix + link curve. Ref: `match_matrix` |
+| Global mapper | B | Database → Cameras + Points | default (> 1000 images: always; see §9). Refine focal / distortion, max tracks |
+| Incremental mapper | B | Database → Cameras + Points | `ba_global_function_tolerance = 1e-6`; refine focal / distortion, initial pair angle, accept harder frames |
 | Model stats | Li | Cameras + Points → (panel + PNG) | registered frames, split models, fx vs prior, reprojection error, track length, far-away cameras. Ref: `model_stats`, `point_metrics` |
 
 ### Model editing (each a small COLMAP building block)
@@ -511,8 +511,8 @@ where they exist (point counts, registered frames, PSNR).
   (pairs list), `image_registrator`, `point_triangulator`, `bundle_adjuster`, global mapper command name,
   `image_undistorter`, `patch_match_stereo`, `stereo_fusion` (mask path), progress output to parse.
   (The Windows `colmap.exe` 4.2.1 CUDA build is in `tmp/colmap/`.)
-- Whether sequential matching's built-in loop detection is reproduced well enough by Sequential pairs +
-  Vocab-tree pairs, or Match should also offer COLMAP's own sequential matcher as a mode.
+- Match offers COLMAP's own matchers as modes (sequential + loop detection is the default). Pair nodes and a
+  Pairs input are still needed for 4D (each new frame against its top-K scene frames); build them then.
 - Pick Frames' bake decodes the video a second time (grabbing up to the last chosen frame). If too slow,
   fuse it with Frame Scores into one bake that keeps the sharpest frame per interval in memory, as the
   notebooks do (picking would then be a setting of that bake and lose its live count).
