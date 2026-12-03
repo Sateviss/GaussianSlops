@@ -146,6 +146,18 @@ class SplattingNode:
                 s.display_shape = shape_for(s.bl_idname)
                 self.outputs.move(len(self.outputs) - 1, k)
 
+    def add_missing_inputs(self):
+        """Inputs (data and parameters) the class defines that a saved node lacks, added in their place."""
+        want = [(i[0], i[1], idname(i[2]), i[3]) for i in self.inputs_def]
+        labels = {p[0]: p[1] for p in self.params_def}
+        want += [(ident, labels[ident], idn, False) for ident, idn in self.param_idnames()]
+        have = {s.identifier for s in self.inputs}
+        for k, (ident, label, idn, multi) in enumerate(want):
+            if ident not in have:
+                s = self.inputs.new(idn, label, identifier=ident, use_multi_input=multi)
+                s.display_shape = shape_for(s.bl_idname)
+                self.inputs.move(len(self.inputs) - 1, k)
+
     def sync_sockets(self):
         """Socket names and tooltips from the class definition (also run on file load, so saved trees pick
         up renamed labels and new tooltips, and new outputs)."""

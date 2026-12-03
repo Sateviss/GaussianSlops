@@ -641,9 +641,11 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
     input_tips = {"cameras": "Optional: the model's Cameras", "points": "Optional: its Points",
                   "markers": "Optional: its Markers (Detect Markers); Markers mode measures them"}
     output_tips = {t: f"The {label}, scaled about the origin" for t, label in GEOMETRY}
-    params_def = (("size_mm", "Marker Size", "float",
-                   dict(default=70.0, min=1.0, soft_max=1000.0, precision=1,
-                        description="Printed side of the markers in millimetres (the outer black square)")),
+    params_def = (("marker_size", "Marker Size", "float",
+                   dict(default=0.07, min=1e-4, soft_max=1.0, precision=4, step=0.1, subtype="DISTANCE",
+                        unit="LENGTH",
+                        description="Printed side of the markers (the outer black square), in scene units: type "
+                                    "\"70 mm\" or \"7 cm\". The model is scaled so the markers measure this")),
                   ("factor", "Factor", "float",
                    dict(default=1.0, min=1e-6, soft_max=100.0, precision=4,
                         description="Factor mode: multiply all sizes by this")))
@@ -661,14 +663,30 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
         if self.mode == "MARKERS":
             out.pop("factor", None)
         else:
-            out.pop("size_mm", None)
+            out.pop("marker_size", None)
             out.pop("marker_ids", None)
         return out
 
     def sync_sockets(self):
+        old = next((s for s in self.inputs if s.identifier == "size_mm"), None)
+        if old is not None:  # saved with Marker Size in millimetres: now a scene length
+            mm = getattr(old, "default_value", None)  # its socket class is gone: read the stored property
+            if mm is None:
+                try:
+                    mm = old["default_value"]
+                except (KeyError, TypeError):
+                    mm = 70.0
+            mm, froms = float(mm), [l.from_socket for l in old.links]
+            self.inputs.remove(old)
+            self.add_missing_inputs()
+            new = self.inputs["marker_size"] if "marker_size" in self.inputs else None
+            if new is not None:
+                new.default_value = mm / 1000.0
+                for f in froms:
+                    self.id_data.links.new(f, new)
         super().sync_sockets()
         for s in self.inputs:
-            if s.identifier == "size_mm":
+            if s.identifier == "marker_size":
                 s.enabled = self.mode == "MARKERS"
             elif s.identifier == "factor":
                 s.enabled = self.mode == "FACTOR"
@@ -684,10 +702,10 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
                 raise NodeError("connect Detect Markers' Markers")
             ids, corners = chosen_markers(inputs["markers"], self.marker_ids)
             sides = marker_sides(corners) * CO.scale_of(m)  # in the input's units
-            f = float(values["size_mm"]) / 1000.0 / float(sides.mean())
-            mm = sides * f * 1000
-            info = {"scale": f"× {f:.4g}: 1 unit = {CO.scale_of(m) * f:.4g} m",
-                    "sides": f"{mm.min():.1f}–{mm.max():.1f} mm (spread {mm.std():.1f}) over "
+            f = float(values["marker_size"]) / float(sides.mean())
+            out = sides * f  # in scene units
+            info = {"scale": f"× {f:.4g}: 1 model unit = {_length(CO.scale_of(m) * f)}",
+                    "sides": f"{_length(out.min())}–{_length(out.max())} (spread {_length(out.std())}) over "
                              f"{len(ids)} marker{'s' if len(ids) > 1 else ''}"}
         new = np.diag([f, f, f, 1.0]) @ m
         return _apply(inputs, new, bool((ref.get("coords") or {}).get("aligned"))), info
@@ -696,6 +714,14 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
         layout.prop(self, "mode", expand=True)
         if self.mode == "MARKERS":
             layout.prop(self, "marker_ids")
+
+
+def _length(v: float) -> str:
+    """A length in the scene's units ("70.1 mm"), or a plain number with no unit system."""
+    us = bpy.context.scene.unit_settings if bpy.context.scene else None
+    if us is None or us.system == "NONE":
+        return f"{v:.4g}"
+    return bpy.utils.units.to_string(us.system, "LENGTH", v * us.scale_length, precision=3)
 
 
 def empty_rigid(obj) -> np.ndarray:

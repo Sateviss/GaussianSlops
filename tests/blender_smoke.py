@@ -703,7 +703,7 @@ if s["Mapper"] == "baked":
             for sid in ("cameras", "points"):
                 tree.links.new(tree.nodes["Mapper"].outputs[sid], sc.inputs[sid])
             tree.links.new(dm.outputs["markers"], sc.inputs["markers"])
-            sk(sc, "size_mm").default_value = 70.0
+            sk(sc, "marker_size").default_value = 0.07
             al = tree.nodes.new("SplattingAlignNode")
             al.mode = "MARKERS"
             al.marker_ids = str(int(mz["ids"][0]))
