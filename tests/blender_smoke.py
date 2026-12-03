@@ -358,25 +358,32 @@ if s["Mapper"] == "baked":
     label = V.refresh(v3)
     img = bpy.data.images.get("Splatting Viewer")
     check(label == "matches" and img is not None and "matches.png" in img.filepath, f"match plot shown: {label}")
-    # Point Metrics → Compare (error ≤ 1 px) → Filter Points → Viewer: only the kept points; Not → Filter Points →
+    # Point Attributes → Compare (error ≤ 1 px) → Filter Points → Viewer: only the kept points; Not → Filter Points →
     # Set Point Colour shows the removed ones as their own cloud, in one colour;
-    # Point Metrics again on the filtered points gives the same errors for the kept points.
+    # Point Attributes on the filtered points gives the same errors for the kept points.
     import numpy as np
 
-    pm = tree.nodes.new("SplattingPointMetricsNode")
+    pm = tree.nodes.new("SplattingPointAttributesNode")
     tree.links.new(tree.nodes["Mapper"].outputs["points"], pm.inputs["points"])
-    engine.bake(tree, pm.name)
-    runtime.run_until_idle(timeout=900)
+    dc = tree.nodes.new("SplattingDistanceToCamerasNode")
+    tree.links.new(tree.nodes["Mapper"].outputs["points"], dc.inputs["points"])
+    tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dc.inputs["cameras"])
     r = engine.results(tree)
-    check(r[pm.name].state == "baked", f"Point Metrics baked: {r[pm.name].state} {r[pm.name].error} {r[pm.name].info}")
-    if r[pm.name].state == "baked":
+    check(r[pm.name].state == "ready", f"Point Attributes ready at once: {r[pm.name].state} {r[pm.name].error} {r[pm.name].info}")
+    if r[pm.name].state == "ready":
         err = r[pm.name].outputs["error"]
         e = A.load(err)[0]
         ang = A.load(r[pm.name].outputs["angle"])[0]
         views = A.load(r[pm.name].outputs["views"])[0]
+        z = scene3d.load_npz(pts)
         check(len(e) == pts["n"] and err["domain"] == pts["hash"] and (views >= 2).all() and (ang >= 0).all()
-              and abs(float(np.mean(e)) - float(np.mean(scene3d.load_npz(pts)["error"]))) < 1e-3,
-              f"metrics on the mapper's points: {r[pm.name].info}")
+              and (ang > 0).mean() > 0.9 and len(z["track"]) == int(views.sum()) and np.allclose(e, z["error"]),
+              f"attributes of the mapper's points: {r[pm.name].info}")
+        out = A.load(r[dc.name].outputs["outside"])[0] if r[dc.name].state == "ready" else np.zeros(0)
+        b0, b1 = np.percentile(scene3d.load_npz(cams)["C"], [1, 99], axis=0)
+        want_out = np.linalg.norm(np.maximum(np.maximum(b0 - z["xyz"], z["xyz"] - b1), 0), axis=1)
+        check(len(out) == pts["n"] and np.allclose(out, want_out, atol=1e-5),
+              f"distance to cameras: {r[dc.name].state} {r[dc.name].error} {r[dc.name].info}")
         cmp_ = tree.nodes.new("SplattingCompareNode")
         cmp_.operation = "LESS_EQUAL"
         tree.links.new(pm.outputs["error"], next(s for s in cmp_.inputs if s.identifier == "a"))
@@ -557,13 +564,18 @@ if s["Mapper"] == "baked":
         check(o3 is not None and len(c3) == want and np.allclose(c3[:, 0], np.clip(kept_e, 0, 1), atol=0.01)
               and np.allclose(c3[:, 1], 0.5, atol=0.01), f"points coloured by a vector Array, filtered after: {r[paint3.name].error if o3 is None else len(c3)}")
 
-        pm2 = tree.nodes.new("SplattingPointMetricsNode")
+        pm2 = tree.nodes.new("SplattingPointAttributesNode")
         tree.links.new(fp.outputs["points"], pm2.inputs["points"])
-        engine.bake(tree, pm2.name)
-        runtime.run_until_idle(timeout=900)
         r = engine.results(tree)
-        e2 = A.load(r[pm2.name].outputs["error"])[0] if r[pm2.name].state == "baked" else np.zeros(0)
-        check(len(e2) == want and np.allclose(e2, e[e <= 1.0]), f"metrics of the filtered points: {r[pm2.name].state} {r[pm2.name].error}")
+        e2 = A.load(r[pm2.name].outputs["error"])[0] if r[pm2.name].state == "ready" else np.zeros(0)
+        check(len(e2) == want and np.allclose(e2, e[e <= 1.0]) and r[pm2.name].outputs["error"]["domain"] == r[fp.name].outputs["points"]["hash"],
+              f"attributes of the filtered points: {r[pm2.name].state} {r[pm2.name].error}")
+        dc2 = tree.nodes.new("SplattingDistanceToCamerasNode")
+        tree.links.new(fp.outputs["points"], dc2.inputs["points"])
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dc2.inputs["cameras"])
+        r = engine.results(tree)
+        o2 = A.load(r[dc2.name].outputs["outside"])[0] if r[dc2.name].state == "ready" else np.zeros(0)
+        check(len(o2) == want and np.allclose(o2, out[e <= 1.0]), f"distance of the filtered points: {r[dc2.name].error}")
 
     # Freeing Features removes its links, never the frames they point to.
     first_frame = Path(frames["bake_dir"]) / frames["captures"][0]["dir"] / frames["captures"][0]["names"][0]

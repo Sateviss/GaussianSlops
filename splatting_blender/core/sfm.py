@@ -34,3 +34,10 @@ def overlap_seconds(times, overlap: int) -> float | None:
     if len(t) < 2:
         return None
     return float(np.median(np.diff(np.sort(t)))) * overlap
+
+
+def outside_box(xyz: np.ndarray, centres: np.ndarray, lo: float = 1.0, hi: float = 99.0) -> np.ndarray:
+    """Distance outside the box of the camera centres' lo–hi percentiles (never min/max: a few frames of the
+    global mapper land far away)."""
+    b0, b1 = np.percentile(centres, [lo, hi], axis=0)
+    return np.linalg.norm(np.maximum(np.maximum(b0 - xyz, xyz - b1), 0), axis=1)

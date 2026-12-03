@@ -329,6 +329,9 @@ def match(job: Job) -> dict:
 
 # ---- Mappers -------------------------------------------------------------------------------------
 
+# Per-point attributes the mappers store in points.npz (key: dtype), read by the add-on's Point Attributes.
+POINT_ATTRIBUTES = {"error": "float", "views": "int", "angle": "float"}
+
 def model_stats(rec) -> dict:
     """Summary of a reconstruction plus one row per camera (notebook 01 `model_stats`)."""
     per_cam, folder = {}, {}
@@ -353,8 +356,46 @@ def _cam_from_world(im):
     return c() if callable(c) else c
 
 
+def triangulation_angles(rays: np.ndarray, track_len: np.ndarray) -> np.ndarray:
+    """Largest angle (°) between any two unit rays of each track (rays concatenated, `track_len` per point)."""
+    out = np.zeros(len(track_len))
+    off = np.concatenate([[0], np.cumsum(track_len)])
+    for k, (a, b) in enumerate(zip(off[:-1], off[1:])):
+        if b - a > 1:
+            r = rays[a:b]
+            out[k] = np.degrees(np.arccos(np.clip((r @ r.T).min(), -1.0, 1.0)))
+    return out
+
+
+def point_table(rec, image_ids: list[int], pids: list[int] | None = None) -> dict:
+    """Per point of `rec` (all, or `pids` in that order): xyz, rgb, ids and the point attributes error (px),
+    views (track length) and angle (largest triangulation angle, °), plus the tracks as `track` (index into
+    `image_ids` per observation, points in order, `views` long each)."""
+    index = {iid: k for k, iid in enumerate(image_ids)}
+    pids = list(rec.points3D.keys()) if pids is None else [int(p) for p in pids]
+    n = len(pids)
+    xyz = np.empty((n, 3), np.float32)
+    rgb = np.empty((n, 3), np.uint8)
+    err = np.empty(n, np.float32)
+    views = np.empty(n, np.int32)
+    track = []
+    for k, pid in enumerate(pids):
+        p = rec.points3D[pid]
+        xyz[k], rgb[k], err[k] = p.xyz, p.color, p.error
+        t = [index[e.image_id] for e in p.track.elements]
+        views[k] = len(t)
+        track.extend(t)
+    track = np.asarray(track, np.int32)
+    centres = np.array([np.asarray(rec.image(i).projection_center()) for i in image_ids], np.float64).reshape(-1, 3)
+    rays = centres[track] - np.repeat(xyz.astype(np.float64), views, axis=0)
+    rays /= np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-12)
+    angle = triangulation_angles(rays, views).astype(np.float32)
+    return dict(xyz=xyz, rgb=rgb, ids=np.asarray(pids, np.int64), error=err, views=views, angle=angle, track=track)
+
+
 def export_model(rec, out_dir: Path) -> dict:
-    """cameras.npz and points.npz for the add-on's Viewer (Blender has no pycolmap)."""
+    """cameras.npz and points.npz for the add-on (Blender has no pycolmap): the points carry their attributes
+    (error, views, angle) and tracks, read by Point Attributes and the Viewer."""
     ids = sorted(rec.reg_image_ids(), key=lambda i: rec.image(i).name)
     names, R, C, K = [], [], [], []
     for iid in ids:
@@ -369,16 +410,9 @@ def export_model(rec, out_dir: Path) -> dict:
     np.savez(out_dir / "cameras.npz", names=np.array(names), image_ids=np.array(ids, np.int64),
              R=np.array(R, np.float64).reshape(-1, 3, 3), C=np.array(C, np.float64).reshape(-1, 3),
              K=np.array(K, np.float64).reshape(-1, 6))
-    n = rec.num_points3D()
-    xyz = np.empty((n, 3), np.float32)
-    rgb = np.empty((n, 3), np.uint8)
-    err = np.empty(n, np.float32)
-    views = np.empty(n, np.int32)
-    pids = np.empty(n, np.int64)
-    for k, (pid, p) in enumerate(rec.points3D.items()):
-        xyz[k], rgb[k], err[k], views[k], pids[k] = p.xyz, p.color, p.error, p.track.length(), pid
-    np.savez(out_dir / "points.npz", xyz=xyz, rgb=rgb, error=err, views=views, ids=pids)
-    return dict(n_cameras=len(ids), n_points=n)
+    table = point_table(rec, ids)
+    np.savez(out_dir / "points.npz", **table)
+    return dict(n_cameras=len(ids), n_points=len(table["ids"]))
 
 
 def finish_mapping(job: Job, sparse: Path, db_handle: dict) -> dict:
@@ -423,7 +457,8 @@ def finish_mapping(job: Job, sparse: Path, db_handle: dict) -> dict:
     outputs = {
         "cameras": dict(type="cameras", file="cameras.npz", captures=db_handle.get("captures", []),
                         n=st["registered"], **common),
-        "points": dict(type="points", file="points.npz", n=st["points"], visibility="tracks", **common),
+        "points": dict(type="points", file="points.npz", n=st["points"], visibility="tracks",
+                       attributes=POINT_ATTRIBUTES, **common),
     }
     return dict(outputs=outputs, info=info)
 

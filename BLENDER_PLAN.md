@@ -189,9 +189,14 @@ they describe, tied to it by the domain's identity.
   a plot; several Arrays stack as panels of one plot, a vector Array as one panel per component; Points coloured by an Array: Set Point Colour, or the Viewer's Colour by Array).
 - **Vector Arrays** (dtype `vector`, n × 3: positions, directions, colours as r, g, b) and a **Vector** value socket (one vector; numbers convert into it as x = y = z, never back). **Combine XYZ**, **Separate XYZ** and **Vector Math** (Blender's operations; a Vector and a Value output, one shown per operation) work on single vectors or per element, numbers and number Arrays broadcasting to all three components. The number math nodes refuse vectors with an error.
 - **Measures**: nodes that compute an expensive per-element number output it as an Array (Frame Scores:
-  Sharpness; Point metrics: reprojection error, view count, triangulation angle; Multi-view votes: Agree and
+  Sharpness; Distance to Cameras: Outside Cameras; Multi-view votes: Agree and
   See-past; Isolation; …). Cheap per-element measures can be Array outputs of the data node itself (Splats:
   opacity, scale).
+- **Point attributes** (as Geometry Nodes attributes): per-point values a producer already knows travel in the
+  Points file and are listed in the handle (`attributes`, key: dtype); the mappers store reprojection error, view
+  count, triangulation angle (and the tracks, `track`). **Point Attributes** (Li) reads them from any Points as
+  Arrays, instantly, filtered Points included (their kept points' values), so no measure node reopens the
+  COLMAP model. Later producers add theirs (fusion: view count from `.vis`; Merge points: Source).
 - **Rolling Statistic**: median / mean / minimum / maximum over a window of neighbouring elements, per group
   (per video for frame Arrays). It is what the blur test needs: Sharpness ≥ blur ratio × Rolling Median of
   Sharpness, so the test is three nodes instead of settings hidden inside Pick Frames.
@@ -310,7 +315,7 @@ Use separate chains when captures need different settings (e.g. a different fps)
 | Match | B | Database (+ Pairs, later) → Database (copy) | COLMAP's own matchers: **Sequential** (overlap 20, quadratic, loop detection with the preferences' vocab tree URI, auto-downloaded; default), **Exhaustive**, **Vocab Tree** (N most similar frames); guided matching. A linked Pairs input (pair nodes, `matches_importer`) comes with the 4D "against scene" use. Info: verified pairs, frames matching nothing, weak links; plot: match matrix + link curve. Ref: `match_matrix` |
 | Global mapper | B | Database → Cameras + Points | default (> 1000 images: always; see §9). Refine focal / distortion, max tracks |
 | Incremental mapper | B | Database → Cameras + Points | `ba_global_function_tolerance = 1e-6`; refine focal / distortion, initial pair angle, accept harder frames |
-| Model stats | Li | Cameras + Points → (panel + PNG) | registered frames, split models, fx vs prior, reprojection error, track length, far-away cameras. Ref: `model_stats`, `point_metrics` |
+| Model stats | Li | Cameras + Points → (panel + PNG) | registered frames, split models, fx vs prior, reprojection error, track length, far-away cameras. Ref: `model_stats` |
 
 ### Model editing (each a small COLMAP building block)
 | Node | Kind | In → Out | Notes |
@@ -336,8 +341,8 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 
 | Measure | Works on → Arrays | Typical selection | Ref |
 |---|---|---|---|
-| Point metrics (B, pycolmap) | Points with tracks → Reprojection error (px), View count, Triangulation angle (°), Outside cameras (distance outside the 1st–99th percentile box of the camera centres) | error ≤ 2, views ≥ 3, angle ≥ 2, outside ≤ margin | `point_metrics` |
-| Distance to cameras | Points + Cameras → distance outside the camera area (1st–99th percentile box, never min/max) | ≤ margin | prune "crop" in 01 |
+| Point Attributes (Li) | Points → Reprojection error (px), View count, Triangulation angle (°): the values stored with the Points (the mappers store all three) | error ≤ 2, views ≥ 3, angle ≥ 2 | `point_metrics` (computed once by the mapper's export) |
+| Distance to Cameras (Li) | Points (any) + Cameras → Outside cameras: distance outside the 1st–99th percentile box of the camera centres, never min/max | ≤ margin | prune "crop" in 01 |
 | k-NN distance | Points or Splats → mean distance to k neighbours | ≤ mean + std ratio × std (Array Statistic) | `knn_mean_distance` |
 | Mirror ghosts | Points with visibility + Cameras + Planes → share of observers seeing it through a mirror | ≤ share | `through_mirror`, `mirror_ghosts` |
 | Multi-view votes | Points + Depth maps + Cameras → Agree (count), See past (share) | agree ≥ N and see-past ≤ X % | `multiview_votes` |
@@ -349,7 +354,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 
 | Filter | In → Out | Notes |
 |---|---|---|
-| Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Metrics) honour the mask. The Viewer shows only the kept points, with Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
+| Filter Points (Li) | Points + Selection (bool Array on those Points) → Points | the same points file plus a kept-point mask (`keep`, a bool Array over the unfiltered points; `source` = their hash), so it is instant and chains; workers get the mask as a file in the job folder. Measures on filtered Points (Point Attributes, Distance to Cameras) honour the mask. The Viewer shows only the kept points, with Arrays measured on the Points (or on their `source`) as attributes, optionally colouring them (blue → yellow over the 1st–99th percentile); new domain |
 | Set Point Colour (Li) | Points + Colour (a colour, or a vector Array of r, g, b per point, or a number Array = grey) → Points | the Viewer's colours (`colour` in the handle: a list, or a vector Array over the points file so later filters keep each point's colour; Colour by Array wins). The same points: Arrays and Selections measured on the input still fit (`aliases`) |
 | Filter Splats | Splats + Selection → Splats | |
 | Select Cameras | Cameras + Selection (or the node's own capture / every N-th / time-range options) → Cameras | |
@@ -503,7 +508,7 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 2. **SfM**: Detect EXIF, Attach Intrinsics (on Frames), Features, pair nodes, Match, Global/Incremental mapper,
    Model stats, Viewer for Cameras/Points. Coordinate frames in handles.
 3. **Model editing**: Select cameras, Find lost cameras, Register images, Triangulate, Bundle adjust, Detect
-   markers, Align, Scale, Point metrics + Filter Points (+ the preset groups), Mirrors, Shapes.
+   markers, Align, Scale, Point Attributes / Distance to Cameras + Filter Points (+ the preset groups), Mirrors, Shapes.
 4. **Rasters & masks**: Undistort (frames, masks, depth), Manual masks (decide rasteriser), Masks folder,
    Mirror masks, Shape masks, Combine, Apply.
 5. **Dense**: Covisibility, PatchMatch, COLMAP fusion, Render points, Monocular depth, Fill depth, Prompt

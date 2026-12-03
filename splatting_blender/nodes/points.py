@@ -1,13 +1,16 @@
-"""Point measures and filters (BLENDER_PLAN.md §7, Measures and filters): Point Metrics → Compare → Filter Points."""
+"""Point measures and filters (BLENDER_PLAN.md §7, Measures and filters): Point Attributes / Distance to Cameras →
+Compare → Filter Points."""
 
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import bpy
 import numpy as np
 
 from ..core import arrays
+from ..core.sfm import outside_box
 from ..engine import NodeError
 from .base import SplattingNode
 
@@ -29,37 +32,122 @@ def same_points(h: dict) -> list[str]:
     return [h.get("hash"), *h.get("aliases", [])]
 
 
-class SplattingPointMetricsNode(SplattingNode, bpy.types.Node):
-    """Per point of a COLMAP model: reprojection error, view count, triangulation angle and distance outside the
-    camera area, as Arrays on these Points. Compare them into a Selection for Filter Points"""
+# Per-point attributes a Points file may carry (npz key → output socket); producers list theirs in the handle's
+# `attributes` (the mappers: all three; later fusion: views).
+ATTRIBUTES = {"error": "float", "views": "int", "angle": "float"}
 
-    bl_idname = "SplattingPointMetricsNode"
-    bl_label = "Point Metrics"
+
+def points_file(h: dict) -> Path:
+    return Path(h.get("bake_dir") or "") / h["file"]
+
+
+def stored_attributes(h: dict) -> dict:
+    """The attributes (key: dtype) stored in these Points' file."""
+    if h.get("attributes"):
+        return h["attributes"]
+    try:
+        with np.load(points_file(h)) as z:
+            keys = set(z.files)
+    except OSError:
+        return {}
+    return {k: d for k, d in ATTRIBUTES.items() if k in keys}
+
+
+def point_array(h: dict, key: str, dtype: str, values: np.ndarray | None = None) -> dict:
+    """An Array on these Points (the kept points' values for filtered Points), in the Array dtype (stored columns
+    are float32 / int32): the stored column `key`, or `values` computed over the points file."""
+    keep = keep_mask(h)
+    if values is None:
+        try:
+            with np.load(points_file(h)) as z:
+                values = z[key]
+        except (OSError, KeyError) as e:
+            raise NodeError(f"can't read the points' {key}: {e}") from e
+    values = np.asarray(values).astype(arrays.DTYPES[dtype])
+    if keep is not None and len(values) == len(keep):
+        values = values[keep]
+    return arrays.make(h["hash"], [dict(id="all")], [values])
+
+
+class SplattingPointAttributesNode(SplattingNode, bpy.types.Node):
+    """The per-point values stored with these Points, as Arrays on them: reprojection error, view count and
+    triangulation angle (a mapper's points carry all three). Instant; filtered Points give their kept points'
+    values. Compare them into a Selection for Filter Points"""
+
+    bl_idname = "SplattingPointAttributesNode"
+    bl_label = "Point Attributes"
     bl_icon = "PARTICLE_POINT"
 
-    node_type = "point_metrics"
+    kind = "LIGHT"
+    node_type = "point_attributes"
     node_version = 1
     inputs_def = (("points", "Points", "points", False),)
-    input_tips = {"points": "Points with tracks: a mapper's Points (or Filter Points of them)"}
+    input_tips = {"points": "Any Points: a mapper's (or Filter Points / Set Point Colour of them)"}
     outputs_def = (("error", "Reprojection Error", "array"), ("views", "View Count", "array"),
-                   ("angle", "Triangulation Angle", "array"), ("outside", "Outside Cameras", "array"))
+                   ("angle", "Triangulation Angle", "array"))
     output_tips = {
         "error": "Mean reprojection error of each point in pixels (healthy < 1; floaters often > 2)",
         "views": "How many frames see each point (track length; ≥ 3 is well constrained)",
         "angle": "Largest angle between two rays that see the point, in degrees (< 2° = depth poorly known)",
-        "outside": "Distance outside the box of the camera centres (1st–99th percentile), in model units "
-                   "(0 inside the area the cameras walked)",
     }
     required_inputs = ("points",)
 
-    def convert_inputs(self, inputs):
+    def compute(self, inputs, values):
         h = inputs["points"]
-        if h.get("ready") and not h.get("model"):
-            raise NodeError("these Points have no COLMAP model (tracks): connect a mapper's Points")
-        return inputs
+        have = stored_attributes(h)
+        missing = [s.name for s in self.outputs if s.is_linked and s.identifier not in have]
+        if missing:
+            raise NodeError(f"these Points carry no {', '.join(missing)}"
+                            + ("" if have else " (only a mapper's points store these)")
+                            + (": bake the mapper again to store it" if have and "angle" not in have else ""))
+        outs = {k: point_array(h, k, d) for k, d in have.items() if k in ATTRIBUTES}
+        info = {"points": f"{int(h.get('n', 0)):,}"}
+        if "error" in outs and h.get("n"):
+            e = arrays.load(outs["error"])[0]
+            v = arrays.load(outs["views"])[0] if "views" in outs else None
+            info["median"] = (f"error {np.median(e):.3g} px" + (f" · {np.median(v):.3g} views" if v is not None else "")
+                              + (f" · angle {np.median(arrays.load(outs['angle'])[0]):.3g}°" if "angle" in outs else ""))
+        return outs, info
 
-    def preview(self, inputs, values):
-        return {"points": f"{inputs['points'].get('n', 0):,}"}
+
+class SplattingDistanceToCamerasNode(SplattingNode, bpy.types.Node):
+    """How far each point lies outside the area the cameras walked (the box of their centres' 1st–99th
+    percentile, so a few far-off frames don't stretch it), as an Array on the Points. Works on any Points in the
+    cameras' coordinates"""
+
+    bl_idname = "SplattingDistanceToCamerasNode"
+    bl_label = "Distance to Cameras"
+    bl_icon = "OUTLINER_OB_CAMERA"
+
+    kind = "LIGHT"
+    node_type = "distance_to_cameras"
+    node_version = 1
+    inputs_def = (("points", "Points", "points", False), ("cameras", "Cameras", "cameras", False))
+    input_tips = {"points": "The points to measure", "cameras": "The cameras whose centres span the area"}
+    outputs_def = (("outside", "Outside Cameras", "array"),)
+    output_tips = {"outside": "Distance outside the box of the camera centres (1st–99th percentile), in model units "
+                              "(0 inside the area the cameras walked). Compare ≤ a margin to drop far floaters"}
+    required_inputs = ("points", "cameras")
+
+    def compute(self, inputs, values):
+        h, cams = inputs["points"], inputs["cameras"]
+        root = lambda x: (x.get("coords") or {}).get("root")  # noqa: E731
+        if root(h) and root(cams) and root(h) != root(cams):
+            raise NodeError("the Points and Cameras come from different models")
+        try:
+            with np.load(points_file(h)) as z:
+                xyz = z["xyz"].astype(np.float64)
+            with np.load(Path(cams.get("bake_dir") or "") / cams["file"]) as z:
+                centres = z["C"]
+        except (OSError, KeyError) as e:
+            raise NodeError(f"can't read the points or cameras: {e}") from e
+        if not len(centres):
+            raise NodeError("no cameras")
+        d = outside_box(xyz, centres)
+        out = point_array(h, "outside", "float", d)
+        kept = arrays.load(out)[0]
+        share = float((kept > 0).mean()) if len(kept) else 0.0
+        return {"outside": out}, {"outside": f"{share:.1%} of {len(kept):,} points outside the camera area"}
 
 
 class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
@@ -76,7 +164,7 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
     inputs_def = (("points", "Points", "points", False), ("selection", "Selection", "array", False))
     input_tips = {"points": "The points to filter",
                   "selection": "Which points to keep (true/false per point), measured on these Points, e.g. "
-                               "Compare: Point Metrics' Reprojection Error ≤ 2. Combine criteria with Boolean Math"}
+                               "Compare: Point Attributes' Reprojection Error ≤ 2. Combine criteria with Boolean Math"}
     outputs_def = (("points", "Points", "points"),)
     output_tips = {"points": "The kept points (their tracks and colours unchanged). Arrays measured on the input "
                              "Points don't fit these: measure again or filter first"}
@@ -158,4 +246,4 @@ class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
         return {"points": out}, {}
 
 
-CLASSES = [SplattingPointMetricsNode, SplattingFilterPointsNode, SplattingSetPointColourNode]
+CLASSES = [SplattingPointAttributesNode, SplattingDistanceToCamerasNode, SplattingFilterPointsNode, SplattingSetPointColourNode]

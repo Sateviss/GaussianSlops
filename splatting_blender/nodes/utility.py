@@ -461,7 +461,7 @@ class SplattingArrayStatisticNode(UtilityNode, bpy.types.Node):
     node_type = "array_statistic"
     hashed_props = ("data_type", "per_group")
     inputs_def = (("array", "Array", "array", False),)
-    input_tips = {"array": "The values, e.g. Point Metrics' Reprojection Error (yes/no Arrays count as 1 and 0)"}
+    input_tips = {"array": "The values, e.g. Point Attributes' Reprojection Error (yes/no Arrays count as 1 and 0)"}
     required_inputs = ("array",)
     params_def = (("percentile", "Percentile", "float",
                    dict(default=99.0, min=0.0, max=100.0, subtype="PERCENTAGE",

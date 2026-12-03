@@ -191,7 +191,9 @@ def test_resize_geometry(s, size, want):
 
 
 def test_point_measures():
-    from splatting_worker.nodes.points import outside_box, triangulation_angles
+    from core.sfm import outside_box
+
+    triangulation_angles = W.triangulation_angles
 
     # Two rays 90° apart, then one point seen once (no angle).
     rays = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]], float)
