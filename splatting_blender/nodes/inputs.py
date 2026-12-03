@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import bpy
 
 from .. import engine
@@ -48,7 +50,8 @@ class SplattingMediaNode(SplattingNode, bpy.types.Node):
         raw = self.filepath if self.source == "FILE" else self.dirpath
         if not raw:
             raise NodeError("choose a file" if self.source == "FILE" else "choose a folder")
-        return bpy.path.abspath(raw).rstrip("\\/") or raw
+        # Absolute: workers run in their bake folder, so a path relative to Blender's cwd wouldn't resolve.
+        return os.path.abspath(bpy.path.abspath(raw)).rstrip("\\/") or raw
 
     def _scan(self):
         """Captures in the chosen file/folder; scanned once per tree evaluation (hash, outputs, compute)."""
