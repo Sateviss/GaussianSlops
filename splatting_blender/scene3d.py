@@ -374,7 +374,7 @@ def show_markers(name: str, h: dict) -> list:
         lname = f"{name} #{int(mid)}"
         curve = bpy.data.curves.new(lname, "FONT")
         curve.body = f"#{int(mid)}"
-        curve.size = 0.5 * side
+        curve.size = 0.8 * side
         curve.align_x, curve.align_y = "CENTER", "CENTER"
         curve.materials.append(mat)
         lab = _replace(lname, curve)
