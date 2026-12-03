@@ -455,6 +455,37 @@ if s["Mapper"] == "baked":
         check(np.allclose(A.load(r[vdot.name].outputs["value"])[0], e + 1.0), f"Vector Math Dot per element: {r[vdot.name].error}")
         check(r[bad.name].state == "error" and "vector" in r[bad.name].error, f"Math refuses vectors: {r[bad.name].state} {r[bad.name].error}")
         tree.nodes.remove(bad)
+        # Array Statistic: single numbers over the Array, per group as an Array, per component for vectors.
+        st = tree.nodes.new("SplattingArrayStatisticNode")
+        tree.links.new(pm.outputs["error"], sk(st, "array"))
+        sk(st, "percentile").default_value = 50.0
+        div = tree.nodes.new("SplattingMathNode")
+        div.operation = "DIVIDE"
+        tree.links.new(pm.outputs["error"], sk(div, "a"))
+        tree.links.new(sk(st, "max", True), sk(div, "b"))
+        r = engine.results(tree)
+        o = r[st.name].outputs
+        check(r[st.name].state == "ready" and abs(o["max"]["value"] - float(e.max())) < 1e-9
+              and abs(o["percentile"]["value"] - float(np.median(e))) < 1e-9 and abs(o["mean"]["value"] - float(e.mean())) < 1e-9
+              and not sk(st, "v_max", True).enabled, f"Array Statistic: {r[st.name].error} {o.get('max')}")
+        dv = r[div.name].outputs["value"]
+        check(A.is_array(dv) and abs(float(A.load(dv)[0].max()) - 1.0) < 1e-9, f"error ÷ its Max peaks at 1: {r[div.name].error}")
+        st.per_group = True
+        r = engine.results(tree)
+        pg = r[st.name].outputs["max"]
+        check(A.is_array(pg) and pg["domain"] == err["domain"] and np.allclose(A.load(pg)[0], e.max()),
+              f"Per Group: an Array on the same points: {r[st.name].error}")
+        st.per_group = False
+        st.data_type = "VECTOR"
+        r = engine.results(tree)
+        check(r[st.name].state == "error" and "Float" in r[st.name].error, f"wrong Data Type: {r[st.name].error}")
+        stv = tree.nodes.new("SplattingArrayStatisticNode")
+        stv.data_type = "VECTOR"
+        tree.links.new(sk(cxyz, "vector", True), sk(stv, "array"))
+        r = engine.results(tree)
+        vm = r[stv.name].outputs["v_mean"].get("value", [0, 0, 0])
+        check(abs(vm[0] - float(e.mean())) < 1e-9 and abs(vm[1] - 0.5) < 1e-9 and sk(stv, "v_mean", True).enabled
+              and not sk(stv, "mean", True).enabled, f"vector statistic per component: {vm} {r[stv.name].error}")
         paint3 = tree.nodes.new("SplattingSetPointColourNode")
         tree.links.new(tree.nodes["Mapper"].outputs["points"], paint3.inputs["points"])
         tree.links.new(sk(cxyz, "vector", True), sk(paint3, "colour"))

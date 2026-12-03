@@ -1,5 +1,5 @@
 """Value and math utility nodes (shader-editor style): Value, Integer, Boolean, Math, Clamp, Map Range,
-Compare, Boolean Math, Switch, Float to Integer.
+Compare, Boolean Math, Switch, Float to Integer, Rolling Statistic, Array Statistic.
 
 They compute in Blender on every change (no bake). Their outputs are value handles that any parameter
 socket accepts; a parameter's resolved value is part of its node's hash, so driving a setting through these
@@ -435,6 +435,117 @@ class SplattingRollingNode(UtilityNode, bpy.types.Node):
         return {"value": arrays.make(h["domain"], h["groups"], out)}, {}
 
 
+# (identifier, label, description, numpy statistic over the rows of a (n,) or (n, 3) array, NaN ignored)
+STATISTICS = [
+    ("mean", "Mean", "Average", lambda a: np.nanmean(a, axis=0)),
+    ("median", "Median", "Middle value", lambda a: np.nanmedian(a, axis=0)),
+    ("sum", "Sum", "All values added", lambda a: np.nansum(a, axis=0)),
+    ("min", "Min", "Smallest value", lambda a: np.nanmin(a, axis=0)),
+    ("max", "Max", "Largest value", lambda a: np.nanmax(a, axis=0)),
+    ("range", "Range", "Max − Min", lambda a: np.nanmax(a, axis=0) - np.nanmin(a, axis=0)),
+    ("std", "Standard Deviation", "Spread around the mean", lambda a: np.nanstd(a, axis=0)),
+    ("variance", "Variance", "Standard deviation squared", lambda a: np.nanvar(a, axis=0)),
+]
+
+
+def _update_statistic(self, context):
+    self.update_sockets()
+    on_change(self, context)
+
+
+class SplattingArrayStatisticNode(UtilityNode, bpy.types.Node):
+    """Numbers that sum up an Array: mean, median, sum, min, max, range, standard deviation, variance and a
+    percentile (as Geometry Nodes' Attribute Statistic). Over the whole Array, or per group (per video)"""
+
+    bl_idname, bl_label = "SplattingArrayStatisticNode", "Array Statistic"
+    node_type = "array_statistic"
+    hashed_props = ("data_type", "per_group")
+    inputs_def = (("array", "Array", "array", False),)
+    input_tips = {"array": "The values, e.g. Point Metrics' Reprojection Error (yes/no Arrays count as 1 and 0)"}
+    required_inputs = ("array",)
+    params_def = (("percentile", "Percentile", "float",
+                   dict(default=99.0, min=0.0, max=100.0, subtype="PERCENTAGE",
+                        description="Which percentile the Percentile output gives (50 = median, 99 = a top value "
+                                    "that ignores the 1 % most extreme, e.g. floaters)")),)
+    outputs_def = (*((s[0], s[1], "float", True) for s in STATISTICS), ("percentile", "Percentile", "float", True),
+                   *((f"v_{s[0]}", s[1], "vector", True) for s in STATISTICS),
+                   ("v_percentile", "Percentile", "vector", True))
+    output_tips = {**{s[0]: s[2] for s in STATISTICS}, "percentile": "The value below which Percentile % fall",
+                   **{f"v_{s[0]}": s[2] + ", per component" for s in STATISTICS},
+                   "v_percentile": "The Percentile per component"}
+    data_type: bpy.props.EnumProperty(
+        name="Data Type", default="FLOAT", update=_update_statistic, description="Numbers or vectors",
+        items=[("FLOAT", "Float", "An Array of numbers (or yes/no)"),
+               ("VECTOR", "Vector", "A vector Array: every statistic per component")])
+    per_group: bpy.props.BoolProperty(
+        name="Per Group", default=False, update=on_change,
+        description="One statistic per group (per video for frame Arrays), given to every element of the group as "
+                    "an Array on the same data, so it works in per-element math (e.g. Sharpness ÷ its video's "
+                    "Max). Off: single numbers over the whole Array")
+
+    def init(self, context):
+        super().init(context)
+        self.update_sockets()
+
+    def update_sockets(self):
+        vec = self.data_type == "VECTOR"
+        for s in self.outputs:
+            want = s.identifier.startswith("v_") == vec
+            if s.enabled != want:
+                s.enabled = want
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "data_type", text="")
+        layout.prop(self, "per_group")
+
+    def draw_status(self, context, layout, full):
+        r = engine.result(self)
+        if r.error:
+            layout.label(text=r.error, icon="ERROR")
+            return
+        o = r.outputs
+        if "value" in o.get("max", {}) and self.data_type == "FLOAT":
+            layout.label(text=f"min {o['min']['value']:.4g} · max {o['max']['value']:.4g}")
+            layout.label(text=f"mean {o['mean']['value']:.4g} · median {o['median']['value']:.4g}")
+
+    def compute(self, inputs, values):
+        h = inputs["array"]
+        try:
+            vals = arrays.load(h)
+        except arrays.ArrayError as e:
+            raise NodeError(str(e)) from e
+        vec = self.data_type == "VECTOR"
+        if (h.get("dtype") == "vector") != vec:
+            raise NodeError("this is a vector Array: set the Data Type to Vector" if not vec
+                            else "this Array holds numbers: set the Data Type to Float")
+        vals = [np.asarray(v, np.float64) for v in vals]
+        if not sum(len(v) for v in vals):
+            raise NodeError("the Array is empty")
+        q = float(values["percentile"])
+        stats = [*STATISTICS, ("percentile", "", "", lambda a: np.nanpercentile(a, q, axis=0))]
+        with np.errstate(all="ignore"):
+            if self.per_group:
+                if any(len(v) == 0 for v in vals):
+                    raise NodeError("a group of the Array is empty")
+                per = {sid: [np.broadcast_to(fn(v), v.shape).copy() for v in vals] for sid, _l, _d, fn in stats}
+                res = {sid: arrays.make(h["domain"], h["groups"], vs) for sid, vs in per.items()}
+            else:
+                allv = np.concatenate(vals)
+                res = {sid: fn(allv) for sid, _l, _d, fn in stats}
+                bad = [sid for sid, v in res.items() if not np.all(np.isfinite(v))]
+                if bad:
+                    raise NodeError(f"no finite values for {', '.join(bad)} (all NaN?)")
+                res = {sid: (dict(type="vector", value=[float(x) for x in v]) if vec
+                             else dict(type="float", value=float(v))) for sid, v in res.items()}
+        # Both sets of outputs exist; the hidden ones carry zeros.
+        zero = dict(type="float", value=0.0) if vec else dict(type="vector", value=[0.0, 0.0, 0.0])
+        out = {}
+        for sid, _l, _d, _f in stats:
+            out[("v_" if vec else "") + sid] = res[sid]
+            out[("" if vec else "v_") + sid] = zero
+        return out, {}
+
+
 CLASSES = [SplattingValueNode, SplattingIntegerNode, SplattingBooleanNode, SplattingMathNode, SplattingClampNode,
            SplattingMapRangeNode, SplattingCompareNode, SplattingBooleanMathNode, SplattingSwitchNode,
-           SplattingFloatToIntNode, SplattingRollingNode]
+           SplattingFloatToIntNode, SplattingRollingNode, SplattingArrayStatisticNode]

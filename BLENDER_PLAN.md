@@ -195,7 +195,11 @@ they describe, tied to it by the domain's identity.
 - **Rolling Statistic**: median / mean / minimum / maximum over a window of neighbouring elements, per group
   (per video for frame Arrays). It is what the blur test needs: Sharpness ≥ blur ratio × Rolling Median of
   Sharpness, so the test is three nodes instead of settings hidden inside Pick Frames.
-- Later, if needed: **Statistic** (percentiles → a number), **Sample by time** (an Array on one video's frames
+- **Array Statistic** (as Geometry Nodes' Attribute Statistic): Mean, Median, Sum, Min, Max, Range, Standard
+  Deviation, Variance and a Percentile (slider) of an Array; Data Type Float or Vector (per component, the other
+  set of outputs hidden). Single numbers over the whole Array, or **Per Group**: each element gets its group's
+  statistic as an Array on the same data, so per-element math works (Sharpness ÷ its video's Max).
+- Later, if needed: **Sample by time** (an Array on one video's frames
   read at another domain's times), a **Time** Array output on Frame Scores (then Start/End become Compare
   nodes too).
 
@@ -328,7 +332,7 @@ Filter run instantly, so sliders preview live. Each recipe ships as a node-group
 |---|---|---|---|
 | Point metrics (B, pycolmap) | Points with tracks → Reprojection error (px), View count, Triangulation angle (°), Outside cameras (distance outside the 1st–99th percentile box of the camera centres) | error ≤ 2, views ≥ 3, angle ≥ 2, outside ≤ margin | `point_metrics` |
 | Distance to cameras | Points + Cameras → distance outside the camera area (1st–99th percentile box, never min/max) | ≤ margin | prune "crop" in 01 |
-| k-NN distance | Points or Splats → mean distance to k neighbours | ≤ mean + std ratio × std (Statistic node) | `knn_mean_distance` |
+| k-NN distance | Points or Splats → mean distance to k neighbours | ≤ mean + std ratio × std (Array Statistic) | `knn_mean_distance` |
 | Mirror ghosts | Points with visibility + Cameras + Planes → share of observers seeing it through a mirror | ≤ share | `through_mirror`, `mirror_ghosts` |
 | Multi-view votes | Points + Depth maps + Cameras → Agree (count), See past (share) | agree ≥ N and see-past ≤ X % | `multiview_votes` |
 | Inside shapes | Points or Splats + Shapes → inside (bool) | not inside | `inside_cutouts` |
