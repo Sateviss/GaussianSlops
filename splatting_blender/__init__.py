@@ -23,6 +23,7 @@ def register():
     bpy.app.handlers.load_post.append(runtime.on_load_post)
     bpy.app.handlers.save_post.append(runtime.on_save_post)
     bpy.app.handlers.frame_change_post.append(nodes.viewer.on_frame_change)
+    bpy.app.handlers.depsgraph_update_post.append(nodes.cameras.on_depsgraph_update)
     nodes.viewer.register_overlay()
     operators.ensure_timer()
 
@@ -34,7 +35,8 @@ def unregister():
         bpy.app.timers.unregister(runtime.tick)
     for lst, fn in ((bpy.app.handlers.load_post, runtime.on_load_post),
                     (bpy.app.handlers.save_post, runtime.on_save_post),
-                    (bpy.app.handlers.frame_change_post, nodes.viewer.on_frame_change)):
+                    (bpy.app.handlers.frame_change_post, nodes.viewer.on_frame_change),
+                    (bpy.app.handlers.depsgraph_update_post, nodes.cameras.on_depsgraph_update)):
         if fn in lst:
             lst.remove(fn)
     bpy.types.STATUSBAR_HT_header.remove(ui.draw_statusbar)

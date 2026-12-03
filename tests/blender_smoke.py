@@ -593,6 +593,104 @@ if s["Mapper"] == "baked":
         seen2 = A.load(r[fl.name].outputs["seen"]) if r[fl.name].state == "ready" else []
         check(sum(int(a.sum()) for a in seen2) == int(views[e <= 1.0].sum()), f"points seen of the filtered points: {r[fl.name].error}")
 
+        # Register Images: drop the frames Jump > 0.05 marks, register them again with the kept poses fixed.
+        from splatting_blender.core import coords as CO
+
+        gt = tree.nodes.new("SplattingCompareNode")
+        gt.operation = "GREATER_THAN"
+        tree.links.new(fl.outputs["jump"], sk(gt, "a"))
+        sk(gt, "b").default_value = 0.05
+        ri = tree.nodes.new("SplattingRegisterImagesNode")
+        tree.links.new(tree.nodes["Match"].outputs["database"], ri.inputs["database"])
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], ri.inputs["cameras"])
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], ri.inputs["points"])
+        tree.links.new(sk(gt, "value", True), ri.inputs["selection"])
+        n_drop = int(sum(int((a > 0.05).sum()) for a in jump))
+        engine.bake(tree, ri.name)
+        runtime.run_until_idle(timeout=1800)
+        r = engine.results(tree)
+        rc = r[ri.name].outputs.get("cameras", {})
+        check(r[ri.name].state == "baked" and rc.get("n", 0) >= cams["n"] - n_drop and n_drop > 0,
+              f"register images ({n_drop} dropped): {r[ri.name].state} {r[ri.name].error} {r[ri.name].info}")
+        if r[ri.name].state == "baked":
+            z0, z1 = scene3d.load_npz(cams), scene3d.load_npz(rc)
+            i0 = {str(nm): k for k, nm in enumerate(z0["names"])}
+            dropped = set(str(nm) for a, (_c, s0, e0) in zip(jump, __import__("splatting_blender.core.sfm", fromlist=["x"]).capture_groups(z0["names"]))
+                          for nm, v in zip(z0["names"][s0:e0], a) if v > 0.05)
+            kept = [(k, i0[str(nm)]) for k, nm in enumerate(z1["names"]) if str(nm) in i0 and str(nm) not in dropped]
+            moved = max(float(np.abs(z1["C"][a] - z0["C"][b]).max()) for a, b in kept)
+            check(len(kept) >= cams["n"] - n_drop - 1 and moved < 1e-9, f"kept frames keep their poses (max move {moved:.2e})")
+
+        # Detect Markers → Scale (printed size) → Align (a marker); Distance to Cameras follows the scale.
+        dm = tree.nodes.new("SplattingDetectMarkersNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dm.inputs["cameras"])
+        engine.bake(tree, dm.name)
+        runtime.run_until_idle(timeout=900)
+        r = engine.results(tree)
+        mk = r[dm.name].outputs.get("markers", {})
+        check(r[dm.name].state == "baked" and mk.get("n", 0) >= 1, f"markers: {r[dm.name].state} {r[dm.name].error} {r[dm.name].info}")
+        if mk.get("n"):
+            mz = scene3d.load_npz(mk)
+            sc = tree.nodes.new("SplattingScaleNode")
+            for sid in ("cameras", "points"):
+                tree.links.new(tree.nodes["Mapper"].outputs[sid], sc.inputs[sid])
+            tree.links.new(dm.outputs["markers"], sc.inputs["markers"])
+            sk(sc, "size_mm").default_value = 70.0
+            al = tree.nodes.new("SplattingAlignNode")
+            al.mode = "MARKERS"
+            al.marker_ids = str(int(mz["ids"][0]))
+            for sid in ("cameras", "points"):
+                tree.links.new(sc.outputs[sid], al.inputs[sid])
+            tree.links.new(dm.outputs["markers"], al.inputs["markers"])
+            dc3 = tree.nodes.new("SplattingDistanceToCamerasNode")
+            tree.links.new(sc.outputs["points"], dc3.inputs["points"])
+            tree.links.new(sc.outputs["cameras"], dc3.inputs["cameras"])
+            r = engine.results(tree)
+            ms = CO.matrix(r[sc.name].outputs.get("cameras", {})) if r[sc.name].state == "ready" else np.eye(4)
+            side = float(np.mean(np.linalg.norm(mz["corners"] - np.roll(mz["corners"], -1, axis=1), axis=2))) * CO.scale_of(ms)
+            check(r[sc.name].state == "ready" and abs(side - 0.07) < 1e-9, f"scale: marker side {side * 1000:.3f} mm {r[sc.name].error} {r[sc.name].info}")
+            o3 = A.load(r[dc3.name].outputs["outside"])[0] if r[dc3.name].state == "ready" else np.zeros(0)
+            check(np.allclose(o3, out * CO.scale_of(ms)), f"distance in scaled units: {r[dc3.name].error}")
+            ac = r[al.name].outputs.get("cameras", {})
+            ma = CO.display(ac) if r[al.name].state == "ready" else np.eye(4)
+            q = np.c_[mz["corners"][0], np.ones(4)] @ ma.T
+            normal = np.cross(q[1, :3] - q[0, :3], q[0, :3] - q[3, :3])
+            check(r[al.name].state == "ready" and ac["coords"]["aligned"] and np.allclose(q[:, :3].mean(0), 0, atol=1e-9)
+                  and np.allclose(q[:, 2], 0, atol=0.005) and normal[2] > 0
+                  and abs(CO.scale_of(ma) - CO.scale_of(ms)) < 1e-9 and r[al.name].outputs["points"]["aliases"],
+                  f"align on marker #{al.marker_ids}: {r[al.name].error} {r[al.name].info} corners {q[:, :3].round(4).tolist()}")
+            vm = tree.nodes.new("SplattingViewerNode")
+            tree.links.new(dm.outputs["markers"], vm.inputs["data"])
+            V.refresh(vm)
+            mobjs = [o for o in bpy.data.objects if o.name.startswith(f"{vm.name}: ")]
+            check(any(o.type == "MESH" and len(o.data.polygons) == mk["n"] for o in mobjs)
+                  and sum(o.type == "FONT" for o in mobjs) == mk["n"], f"viewer shows the markers: {[o.name for o in mobjs]}")
+
+        # Align on an Empty: Place Empty puts it at the upright guess; its origin becomes (0, 0, 0); moving it re-aligns.
+        ae = tree.nodes.new("SplattingAlignNode")
+        for sid in ("cameras", "points"):
+            tree.links.new(tree.nodes["Mapper"].outputs[sid], ae.inputs[sid])
+        engine.results(tree)
+        bpy.ops.splatting.place_empty(tree=tree.name, node=ae.name)
+        r = engine.results(tree)
+        emp = ae.target
+        ok = emp is not None and r[ae.name].state == "ready"
+        h1 = r[ae.name].hash
+        pz = scene3d.load_npz(pts)["xyz"].astype(np.float64)
+        md = CO.display(r[ae.name].outputs["points"]) if ok else np.eye(4)
+        zs = (np.c_[pz, np.ones(len(pz))] @ md.T)[:, 2]
+        check(ok and abs(np.percentile(zs, 2)) < 1e-6, f"place empty: floor at z = 0 ({np.percentile(zs, 2) if ok else None}) {r[ae.name].error}")
+        if ok:
+            emp.location += emp.matrix_world.to_3x3().normalized() @ __import__("mathutils").Vector((0, 0, 1))  # 1 up its own z
+            bpy.context.view_layer.update()
+            on_dg = __import__("splatting_blender.nodes.cameras", fromlist=["x"]).on_depsgraph_update
+            engine.touch()
+            r = engine.results(tree)
+            md2 = CO.display(r[ae.name].outputs["points"])
+            zs2 = (np.c_[pz, np.ones(len(pz))] @ md2.T)[:, 2]
+            check(r[ae.name].hash != h1 and abs(np.percentile(zs2, 2) + 1.0) < 1e-6 and callable(on_dg),
+                  f"moving the Empty re-aligns: floor at {np.percentile(zs2, 2):.4f}")
+
     # Freeing Features removes its links, never the frames they point to.
     first_frame = Path(frames["bake_dir"]) / frames["captures"][0]["dir"] / frames["captures"][0]["names"][0]
     engine.free(tree, "Features")

@@ -536,3 +536,201 @@ def incremental_mapper(job: Job) -> dict:
     }, on_line=on_line)
     db.unlink()
     return finish_mapping(job, sparse, h)
+
+
+# ---- Model editing -------------------------------------------------------------------------------
+
+def points_keep(h: dict | None) -> np.ndarray | None:
+    """Filter Points' kept-point mask over the points file (None: every point)."""
+    k = (h or {}).get("keep")
+    if not k:
+        return None
+    g = k["groups"][0]
+    with np.load(Path(k.get("bake_dir") or "") / g["file"]) as z:
+        return z[g.get("key", "values")].astype(bool)
+
+
+@node("register_images")
+def register_images(job: Job) -> dict:
+    """Drop the frames the add-on lists (`plan.drop`), then register them again and every frame of the database
+    no model has yet, one by one with COLMAP's mapper steps: PnP, triangulation, local bundle adjustment, the kept
+    frames' poses fixed. No global retriangulation or bundle adjustment (19 GB on 7000 frames). Points a Filter
+    Points removed are deleted first, so registration only trusts the kept ones. Ref: notebook 01 §6c."""
+    import time
+
+    import pycolmap
+
+    t0 = time.time()
+    h_db, cams, pts = job.input("database"), job.input("cameras"), job.input("points", required=False)
+    root = Path(cams["bake_dir"])
+    rec = pycolmap.Reconstruction(str(root / cams["model"]))
+    before = {rec.image(i).name for i in rec.reg_image_ids()}
+    keep = points_keep(pts)
+    removed_points = 0
+    if keep is not None:
+        with np.load(Path(pts["bake_dir"]) / pts["file"]) as z:
+            ids = z["ids"]
+        for pid in ids[~keep]:
+            if rec.exists_point3D(int(pid)):
+                rec.delete_point3D(int(pid))
+                removed_points += 1
+    drop = set(job.plan.get("drop", []))
+    lost_ids = [i for i in rec.reg_image_ids() if rec.image(i).name in drop]
+    for i in lost_ids:
+        rec.deregister_frame(rec.image(i).frame_id)
+    job.progress.set(message="reading the database", fraction=0.05)
+
+    opts = pycolmap.IncrementalPipelineOptions()
+    opts.fix_existing_frames = True  # kept frames keep their poses: only the dropped / new ones are placed
+    opts.ba_refine_focal_length = False
+    opts.ba_refine_extra_params = False
+    opts.ba_refine_principal_point = False
+    m_opts = opts.get_mapper()
+    m_opts.abs_pose_refine_focal_length = False
+    m_opts.abs_pose_refine_extra_params = False
+    if job.settings.get("relaxed"):
+        m_opts.abs_pose_min_num_inliers, m_opts.abs_pose_min_inlier_ratio = 15, 0.15
+    db = pycolmap.Database.open(str(Path(h_db["bake_dir"]) / h_db["file"]))
+    cache = pycolmap.DatabaseCache.create(db, pycolmap.DatabaseCacheOptions(min_num_matches=opts.min_num_matches))
+    db.close()
+    tri, ba = opts.get_triangulation(), opts.get_local_bundle_adjustment()
+    mapper = pycolmap.IncrementalMapper(cache)
+    mapper.begin_reconstruction(rec)
+    reg0 = set(rec.reg_image_ids())
+    todo = lost_ids + [i for i in cache.images if i not in reg0 and i not in lost_ids]
+    total, done, rounds = len(todo), 0, 0
+    while todo:  # repeat: a registered frame adds points that can let its neighbours register
+        rounds += 1
+        got = []
+        for i in todo:
+            if mapper.register_next_image(m_opts, i):
+                mapper.triangulate_image(tri, i)
+                mapper.iterative_local_refinement(opts.ba_local_max_refinements, opts.ba_local_max_refinement_change,
+                                                  m_opts, ba, tri, i)
+                got.append(i)
+                done += 1
+                job.progress.set(fraction=0.1 + 0.8 * done / max(total, 1),
+                                 message=f"round {rounds}: registered {done} of {total}")
+        if not got:
+            break
+        todo = [i for i in todo if i not in set(got)]
+    mapper.end_reconstruction(False)  # the model is updated in place
+    del mapper, cache
+    job.progress.set(message="colours and export", fraction=0.92)
+    image_root = cams.get("image_root")
+    if image_root and Path(image_root).is_dir():
+        rec.extract_colors_for_all_images(str(image_root))
+    sparse = job.out_dir / "sparse" / "0"
+    sparse.mkdir(parents=True, exist_ok=True)
+    rec.write(str(sparse))
+    export_model(rec, job.out_dir)
+    after = {rec.image(i).name for i in rec.reg_image_ids()}
+    back, new = len(drop & after), len(after - before)
+    info = {"frames": f"{len(before)} → {len(after)} registered",
+            "dropped": f"{len(lost_ids)}, {back} came back" + (f"; {new} frames no model had" if new else ""),
+            "points": f"{rec.num_points3D():,}" + (f" ({removed_points:,} filtered out first)" if removed_points else ""),
+            "time": f"{time.time() - t0:.0f} s"}
+    if len(lost_ids) - back:
+        info["_left"] = f"{len(lost_ids) - back} dropped frames could not be registered again (left out)"
+    common = dict(model="sparse/0", image_root=image_root, coords=cams.get("coords"))
+    outputs = {
+        "cameras": dict(type="cameras", file="cameras.npz", captures=cams.get("captures", []), n=len(after), **common),
+        "points": dict(type="points", file="points.npz", n=rec.num_points3D(), visibility="tracks",
+                       attributes=POINT_ATTRIBUTES, **common),
+    }
+    return dict(outputs=outputs, info=info)
+
+
+def detect_aruco(gray: np.ndarray, dictionary: str) -> list[tuple[int, np.ndarray]]:
+    """ArUco markers in one grey image: [(marker id, 4×2 corners)], sub-pixel refined, in COLMAP's pixel
+    convention (pixel centres at +0.5) and the marker's own corner order (clockwise from its top-left), so corner k
+    is the same physical corner in every frame. Ref: notebook 01 `detect_aruco`."""
+    import cv2
+
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary)), params)
+    corners, ids, _ = det.detectMarkers(gray)
+    return [] if ids is None else [(int(i), c[0].astype(np.float64) + 0.5) for c, i in zip(corners, ids.ravel())]
+
+
+def triangulate_corners(rec, detections: dict, max_error_px: float = 3.0) -> dict:
+    """(marker id, corner) → (xyz, inlier views) for every corner seen in ≥ 3 registered frames, with COLMAP's
+    RANSAC triangulation through each camera model (distortion handled). Ref: notebook 01 `triangulate_corners`."""
+    import pycolmap
+
+    obs = {}
+    for iid, dets in detections.items():
+        for mid, c in dets:
+            for k in range(4):
+                obs.setdefault((mid, k), []).append((iid, c[k]))
+    opts = pycolmap.EstimateTriangulationOptions()
+    opts.min_tri_angle = np.deg2rad(2)
+    out = {}
+    for key, lst in obs.items():
+        if len(lst) < 3:
+            continue
+        ims = [rec.image(i) for i, _ in lst]
+        cams = [rec.camera(im.camera_id) for im in ims]
+        # The residual is an angle: the pixel threshold divided by the mean focal length.
+        opts.ransac.max_error = max_error_px / float(np.mean([c.calibration_matrix()[0, 0] for c in cams]))
+        res = pycolmap.estimate_triangulation(np.array([xy for _, xy in lst]), [_cam_from_world(im) for im in ims],
+                                              cams, opts)
+        if res is not None:
+            out[key] = (np.asarray(res["xyz"], float).ravel(), int(np.sum(res["inliers"])))
+    return out
+
+
+@node("detect_markers")
+def detect_markers(job: Job) -> dict:
+    """ArUco markers in every registered frame, each corner triangulated (model coordinates of the input
+    Cameras' files): markers.npz with ids, corners (m × 4 × 3, the marker's own corner order), views per corner,
+    and every detection (frame index, id, 4 × 2 pixels) for the Viewer's frame overlay."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+    import pycolmap
+
+
+    cams = job.input("cameras")
+    dictionary = job.settings.get("dictionary", "DICT_6X6_250")
+    rec = pycolmap.Reconstruction(str(Path(cams["bake_dir"]) / cams["model"]))
+    with np.load(Path(cams["bake_dir"]) / cams["file"]) as z:
+        names, image_ids = [str(n) for n in z["names"]], [int(i) for i in z["image_ids"]]
+    root = Path(cams.get("image_root") or "")
+    job.progress.set(total=len(names), message="detecting markers")
+
+    def one(name):
+        img = read_image(root / name, cv2.IMREAD_GRAYSCALE)
+        return [] if img is None else detect_aruco(img, dictionary)
+
+    threads = int(job.perf.get("threads", 0) or 0) or None
+    detections, rows = {}, []
+    with ThreadPoolExecutor(threads) as pool:  # OpenCV releases the GIL
+        for k, dets in enumerate(pool.map(one, names)):
+            if dets:
+                detections[image_ids[k]] = dets
+                rows += [(k, mid, c) for mid, c in dets]
+            job.progress.advance(1)
+    job.progress.set(message="triangulating corners", fraction=0.95)
+    corners = triangulate_corners(rec, detections)
+    ids = sorted({m for m, _ in corners if all((m, k) in corners for k in range(4))})
+    xyz = np.array([[corners[(m, k)][0] for k in range(4)] for m in ids], np.float64).reshape(-1, 4, 3)
+    views = np.array([[corners[(m, k)][1] for k in range(4)] for m in ids], np.int32).reshape(-1, 4)
+    np.savez(job.out_dir / "markers.npz", ids=np.array(ids, np.int32), corners=xyz, views=views,
+             det_frame=np.array([r[0] for r in rows], np.int32), det_id=np.array([r[1] for r in rows], np.int32),
+             det_xy=np.array([r[2] for r in rows], np.float64).reshape(-1, 4, 2))
+    seen = {}
+    for _k, mid, _c in rows:
+        seen[mid] = seen.get(mid, 0) + 1
+    info = {"frames": f"markers in {len(detections)} of {len(names)} frames",
+            "markers": ", ".join(f"#{m} ({int(views[i].min())} views)" for i, m in enumerate(ids)) or "none triangulated"}
+    lost = sorted(set(seen) - set(ids))
+    if lost:
+        info["_partial"] = (f"seen but not triangulated (a corner in < 3 frames or too little angle): "
+                            f"{', '.join(f'#{m}' for m in lost)}")
+    if not ids:
+        info["_none"] = f"⚠ no {dictionary} marker triangulated: check the dictionary"
+    out = dict(type="markers", file="markers.npz", n=len(ids), ids=ids, dictionary=dictionary,
+               coords=cams.get("coords"), cameras=cams.get("hash"))
+    return dict(outputs={"markers": out}, info=info)

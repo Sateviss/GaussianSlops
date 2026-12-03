@@ -218,3 +218,32 @@ def test_camera_jumps():
     j = camera_jumps(c, groups, {"dev/vid", "dev/vid_b"}, window=5)
     assert j[100] == pytest.approx(0.3, abs=0.03) and np.delete(j[:n], 100).max() < 0.05
     assert j[n] == 0 and j[n + 1] > 1.5
+
+
+def test_tag_frame_and_upright():
+    from core.coords import DISPLAY_UNALIGNED, rigid, scale_of, with_coords
+    from core.sfm import auto_upright, marker_sides, parse_ids, tag_frame
+
+    # A 0.1-wide marker lying on the floor (z = 0), printed face up, read from above: top edge along +x.
+    quad = np.array([[-0.05, 0.05, 0], [0.05, 0.05, 0], [0.05, -0.05, 0], [-0.05, -0.05, 0]], float)  # TL TR BR BL
+    o, R, off = tag_frame([quad + [1, 2, 0]])
+    assert np.allclose(o, [1, 2, 0]) and np.allclose(R[:, 2], [0, 0, 1]) and np.allclose(R[:, 0], [1, 0, 0])
+    two = [quad + [1, 2, 0], quad + [3, 2, 0.001]]
+    o2, R2, off2 = tag_frame(two)
+    assert np.allclose(R2[:, 2], [0, 0, 1], atol=1e-3) and off2 < 1e-3
+    assert np.allclose(marker_sides(np.array([quad])), 0.1)
+    assert parse_ids("3, 7 12") == [3, 7, 12] and parse_ids("") == []
+
+    # Cameras looking along +x with image-down = −z (world up = +z); floor points at z = 0.
+    wfc = np.tile(np.column_stack([[0, -1, 0], [0, 0, -1], [1, 0, 0]]).astype(float), (5, 1, 1))
+    xyz = np.random.default_rng(1).uniform([-2, -2, 0], [2, 2, 2.5], (2000, 3))
+    origin, Ru = auto_upright(wfc, xyz)
+    assert np.allclose(Ru[:, 2], [0, 0, 1]) and np.allclose(Ru[:, 1], [1, 0, 0]) and abs(origin[2]) < 0.1
+
+    # Coordinates: a scaled + moved matrix keeps aliases and reports its scale.
+    h = dict(type="points", hash="p1", coords=dict(root="r", matrix=np.eye(4).tolist(), aligned=False))
+    m = np.diag([2.0, 2.0, 2.0, 1.0]) @ rigid([1, 0, 0], np.eye(3))
+    out = with_coords(h, m, True)
+    assert out["aliases"] == ["p1"] and "hash" not in out and out["coords"]["root"] == "r"
+    assert scale_of(np.asarray(out["coords"]["matrix"])) == pytest.approx(2.0)
+    assert np.allclose(DISPLAY_UNALIGNED[:3, :3] @ [0, -1, 0], [0, 0, 1])

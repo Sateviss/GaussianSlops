@@ -81,3 +81,60 @@ def camera_jumps(centres: np.ndarray, groups: list[tuple[str, int, int]], ordere
             if len(nb):
                 jump[a + j] = np.linalg.norm(c[j] - np.median(c[nb], axis=0)) / size
     return jump
+
+
+def auto_upright(world_from_cam: np.ndarray, xyz: np.ndarray):
+    """First guess for an upright frame (notebook 01 `auto_upright`): phones are held upright, so the cameras'
+    image-down axes average to gravity; the average viewing direction made horizontal is +y. Origin: horizontal
+    median of `xyz` at floor height (2nd percentile along up). Returns (origin, R with columns x, y, z = up)."""
+    up = -world_from_cam[:, :, 1].mean(0)
+    up /= np.linalg.norm(up)
+    fwd = world_from_cam[:, :, 2].mean(0)
+    fwd -= fwd.dot(up) * up
+    if np.linalg.norm(fwd) < 1e-6:
+        fwd = np.cross(up, [1.0, 0.0, 0.0] if abs(up[0]) < 0.9 else [0.0, 1.0, 0.0])
+    y = fwd / np.linalg.norm(fwd)
+    R = np.column_stack([np.cross(y, up), y, up])
+    height = xyz @ up
+    origin = np.median(xyz, axis=0)
+    origin = origin + (np.percentile(height, 2) - origin @ up) * up
+    return origin, R
+
+
+def tag_frame(quads, up_hint=None):
+    """Origin and axes from marker corner quads (4 × 3 each: top-left, top-right, bottom-right, bottom-left),
+    notebook 01 `tag_frame`. One marker: its own frame, x along its top edge, y towards its top, z out of its
+    printed face. Several: z = normal of the plane through all corners (SVD), on the side the faces point to (if
+    they face sideways, the side of `up_hint`); x = the markers' average top edge in that plane.
+    Returns (origin = mean marker centre, R with columns x, y, z, farthest corner's distance from the plane)."""
+    quads = [np.asarray(q, float) for q in quads]
+    tops = [(c[1] - c[0]) + (c[2] - c[3]) for c in quads]
+    ups = [(c[0] - c[3]) + (c[1] - c[2]) for c in quads]
+    faces = [np.cross(t, u) for t, u in zip(tops, ups)]
+    pts = np.vstack(quads)
+    origin = np.mean([c.mean(0) for c in quads], axis=0)
+    if len(quads) == 1:
+        z = faces[0]
+    else:
+        z = np.linalg.svd(pts - pts.mean(0))[2][2]
+        side = z @ np.mean([f / np.linalg.norm(f) for f in faces], axis=0)
+        if abs(side) < 0.5 and up_hint is not None:
+            side = z @ np.asarray(up_hint, float)
+        z = z if side >= 0 else -z
+    z = z / np.linalg.norm(z)
+    x = np.sum([t / np.linalg.norm(t) for t in tops], axis=0)
+    x -= (x @ z) * z
+    if np.linalg.norm(x) < 1e-6:
+        x = np.cross(z, [1.0, 0.0, 0.0] if abs(z[0]) < 0.9 else [0.0, 1.0, 0.0])
+    x /= np.linalg.norm(x)
+    return origin, np.column_stack([x, np.cross(z, x), z]), float(np.abs((pts - origin) @ z).max())
+
+
+def marker_sides(corners: np.ndarray) -> np.ndarray:
+    """Side lengths (m × 4) of marker quads (m × 4 × 3)."""
+    return np.linalg.norm(corners - np.roll(corners, -1, axis=1), axis=2)
+
+
+def parse_ids(text: str) -> list[int]:
+    """"3, 7 12" → [3, 7, 12]."""
+    return [int(t) for t in text.replace(",", " ").split() if t.strip().lstrip("-").isdigit()]

@@ -376,8 +376,8 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             if not h.get("ready"):
                 box.label(text="    not baked yet", icon="TIME")
                 waiting = True
-            elif h.get("type") in ("cameras", "points"):
-                what = "frames" if h["type"] == "cameras" else "points"
+            elif h.get("type") in ("cameras", "points", "markers"):
+                what = {"cameras": "frames", "points": "points", "markers": "markers"}[h["type"]]
                 box.label(text=f"    {h.get('n', '?'):,} {what} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
                 if h["type"] == "points":
                     if scene3d.point_arrays(h, entries):

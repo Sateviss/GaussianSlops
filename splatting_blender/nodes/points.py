@@ -10,6 +10,7 @@ import bpy
 import numpy as np
 
 from ..core import arrays
+from ..core.coords import matrix, scale_of
 from ..core.sfm import outside_box
 from ..engine import NodeError
 from .base import SplattingNode
@@ -125,8 +126,8 @@ class SplattingDistanceToCamerasNode(SplattingNode, bpy.types.Node):
     inputs_def = (("points", "Points", "points", False), ("cameras", "Cameras", "cameras", False))
     input_tips = {"points": "The points to measure", "cameras": "The cameras whose centres span the area"}
     outputs_def = (("outside", "Outside Cameras", "array"),)
-    output_tips = {"outside": "Distance outside the box of the camera centres (1st–99th percentile), in model units "
-                              "(0 inside the area the cameras walked). Compare ≤ a margin to drop far floaters"}
+    output_tips = {"outside": "Distance outside the box of the camera centres (1st–99th percentile), in the Points' units "
+                              "(metres after Scale; 0 inside the area the cameras walked). Compare ≤ a margin to drop far floaters"}
     required_inputs = ("points", "cameras")
 
     def compute(self, inputs, values):
@@ -143,7 +144,7 @@ class SplattingDistanceToCamerasNode(SplattingNode, bpy.types.Node):
             raise NodeError(f"can't read the points or cameras: {e}") from e
         if not len(centres):
             raise NodeError("no cameras")
-        d = outside_box(xyz, centres)
+        d = outside_box(xyz, centres) * scale_of(matrix(h))  # in the Points' units (metres once scaled)
         out = point_array(h, "outside", "float", d)
         kept = arrays.load(out)[0]
         share = float((kept > 0).mean()) if len(kept) else 0.0

@@ -18,6 +18,7 @@ import bpy
 import numpy as np
 
 from .core import arrays
+from .core import coords
 
 COLLECTION = "Splatting Viewer"
 MATERIAL = "Splatting Points"
@@ -68,7 +69,8 @@ def _replace(name: str, data):
         return obj
     old, obj.data = obj.data, data
     if old is not None and old.users == 0:
-        (bpy.data.meshes if isinstance(old, bpy.types.Mesh) else bpy.data.pointclouds).remove(old)
+        (bpy.data.meshes if isinstance(old, bpy.types.Mesh) else bpy.data.curves if isinstance(old, bpy.types.Curve)
+         else bpy.data.pointclouds).remove(old)
     return obj
 
 
@@ -86,13 +88,9 @@ def _orient(obj, h: dict) -> None:
     col = _collection()
     if obj.name not in col.objects:
         col.objects.link(obj)
-    coords = h.get("coords") or {}
-    m = np.asarray(coords.get("matrix", np.eye(4)), np.float64)
-    if not coords.get("aligned"):
-        m = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], np.float64) @ m  # Rx(−90°)
     from mathutils import Matrix
 
-    obj.matrix_world = Matrix(m.tolist())
+    obj.matrix_world = Matrix(coords.display(h).tolist())
 
 
 def show_cameras(name: str, h: dict, scale: float = 1.0):
@@ -238,6 +236,44 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
     return obj
 
 
+def show_markers(name: str, h: dict) -> list:
+    """One quad per triangulated marker (a face with its `marker_id`) and a text label "#id" above each, so the
+    ids to type into Align / Scale can be read off the 3D view."""
+    z = load_npz(h)
+    ids, corners = z["ids"], z["corners"]
+    mesh = bpy.data.meshes.new(name)
+    verts = corners.reshape(-1, 3)
+    faces = np.arange(len(verts), dtype=np.int32).reshape(-1, 4)
+    mesh.from_pydata(verts.tolist(), [], faces.tolist())
+    a = mesh.attributes.new("marker_id", "INT", "FACE")
+    a.data.foreach_set("value", ids.astype(np.int32))
+    mesh.update()
+    obj = _replace(name, mesh)
+    _orient(obj, h)
+    labels = []
+    for i, mid in enumerate(ids):
+        c = corners[i]
+        side = float(np.linalg.norm(c[1] - c[0])) or 1.0
+        lname = f"{name} #{int(mid)}"
+        curve = bpy.data.curves.new(lname, "FONT")
+        curve.body = f"#{int(mid)}"
+        curve.size = side
+        curve.align_x, curve.align_y = "CENTER", "CENTER"
+        lab = _replace(lname, curve)
+        _orient(lab, h)
+        from mathutils import Matrix
+
+        x = (c[1] - c[0]) / side
+        y = (c[0] - c[3]) / (np.linalg.norm(c[0] - c[3]) or 1.0)
+        zax = np.cross(x, y)
+        local = np.eye(4)
+        local[:3, :3] = np.column_stack([x, y, zax])
+        local[:3, 3] = c.mean(0) + 0.6 * side * zax  # just in front of the printed face
+        lab.matrix_world = Matrix((coords.display(h) @ local).tolist())
+        labels.append(lab)
+    return [obj, *labels]
+
+
 def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False) -> list[str]:
     """Build/refresh the 3D objects of a viewer's links; remove its objects for links that are gone. Returns the
     object names. Every call resets each object's placement and visibility; the data is rebuilt when its inputs
@@ -245,10 +281,15 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
     cams = next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
     keep = []
     for name, h in entries:
-        if not h.get("ready") or h.get("type") not in ("cameras", "points"):
+        if not h.get("ready") or h.get("type") not in ("cameras", "points", "markers"):
             continue
         obj_name = f"{prefix}: {name}"
         keep.append(obj_name)
+        if h["type"] == "markers":
+            for o in show_markers(obj_name, h):
+                o["splatting_hash"] = h.get("hash", "")
+                keep.append(o.name)
+            continue
         extra = point_arrays(h, entries) if h["type"] == "points" else []
         sig = "|".join([h.get("hash", ""), *(a.get("hash", "") for _n, a in entries if arrays.is_array(a))]
                        + ([f"c{int(colour_by_array)}"] if h["type"] == "points" else []))
