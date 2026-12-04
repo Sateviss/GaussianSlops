@@ -198,7 +198,7 @@ class _Evaluator:
                     raise NodeError(f"{s.name}: the linked node has an error")
                 continue
             hs = [h for h in hs if h is not None]
-            if link_type_of(s.bl_idname) == "array":
+            if link_type_of(s.bl_idname) == "array" and s.identifier not in n.array_inputs:
                 for h in hs:
                     if "value" in h:
                         raise NodeError(f"{s.name} needs an Array, the linked node gives a single number")
@@ -212,7 +212,12 @@ class _Evaluator:
         for sid in n.required_inputs:
             if not inputs.get(sid):
                 raise NodeError(f"connect {next(s.name for s in n.inputs if s.identifier == sid)}")
-        inputs = n.convert_inputs(inputs)
+        inputs = n.convert_inputs(n.fill_arrays(inputs))
+        if n.kind == "BAKED":  # an empty set (a filter that kept nothing) can't be baked
+            for sid, h in inputs.items():
+                if isinstance(h, dict) and h.get("type") in ("cameras", "views", "points", "frames") and h.get("n") == 0:
+                    name = next((s.name for s in n.inputs if s.identifier == sid), sid)
+                    raise NodeError(f"{name}: no {'points' if h['type'] == 'points' else 'frames'} (an empty set)")
         r.inputs, r.values = inputs, values
         in_hashes = {k: ([h["hash"] for h in v] if isinstance(v, list) else (v["hash"] if v else None))
                      for k, v in inputs.items()}
@@ -383,9 +388,28 @@ def _prepare(tree_name: str, node_name: str) -> dict:
                 final_dir=store.final_dir(n.node_type, r.hash), python=python)
 
 
+def bake_users(tree, node_name: str, node_type: str, h: str) -> list:
+    """Other running or queued bakes (jobs) that read this bake: queued ones list the node among their
+    deps, running ones name its folder in their job.json (Windows can't delete files a worker has open)."""
+    key, folder = (tree.name, node_name), f"{node_type}/{h}"
+    users = []
+    for j in JOBS.active():
+        if j.key == key:
+            continue
+        spec = ""
+        if j.out_dir and (Path(j.out_dir) / "job.json").is_file():
+            spec = (Path(j.out_dir) / "job.json").read_text(encoding="utf-8").replace("\\\\", "/").replace("\\", "/")
+        if key in j.deps or folder in spec:
+            users.append(j)
+    return users
+
+
 def free(tree, node_name: str) -> None:
     n = tree.nodes[node_name]
     r = result(n)
+    if r.hash:
+        for j in bake_users(tree, node_name, n.node_type, r.hash):
+            JOBS.cancel(j.key)
     JOBS.cancel((tree.name, node_name))
     if r.hash:
         BakeStore(P.scene_dir()).free(n.node_type, r.hash)

@@ -35,7 +35,7 @@ class SplattingDetectExifNode(SplattingNode, bpy.types.Node):
 
     node_type = "detect_exif"
     inputs_def = (("frames", "Frames", "frames", False),)
-    input_tips = {"frames": "Frames with the original photos (Media's Photos, or Combine Frames). Video frames pass "
+    input_tips = {"frames": "Frames with the original photos (Media's Photos, or a Join of Frames). Video frames pass "
                             "through with the container's make/model"}
     outputs_def = (("frames", "Frames", "frames"),)
     output_tips = {"frames": "The same frames with EXIF per capture; photo captures split by device + size. Attach "
@@ -50,7 +50,7 @@ class SplattingDetectExifNode(SplattingNode, bpy.types.Node):
 
 class SplattingAttachIntrinsicsNode(SplattingNode, bpy.types.Node):
     """Start intrinsics for every capture in the Frames: camera model and focal length. Use one node per chain
-    when captures need different values, then Combine Frames"""
+    when captures need different values, then Join"""
 
     bl_idname = "SplattingAttachIntrinsicsNode"
     bl_label = "Attach Intrinsics"
@@ -59,7 +59,7 @@ class SplattingAttachIntrinsicsNode(SplattingNode, bpy.types.Node):
     node_type = "attach_intrinsics"
     kind = "LAZY"
     inputs_def = (("frames", "Frames", "frames", False),)
-    input_tips = {"frames": "Raw frames: Pick Frames, Media photos, Combine Frames or Transform Frames"}
+    input_tips = {"frames": "Raw frames: Pick Frames, Media photos, a Join of Frames or Transform Frames"}
     params_def = (
         ("focal_factor", "Focal × Long Side", "float",
          dict(default=0.0, min=0.0, soft_max=2.0, precision=3, step=1,
@@ -124,7 +124,7 @@ class SplattingFeaturesNode(SplattingNode, bpy.types.Node):
     node_type = "features"
     gpu = True
     inputs_def = (("frames", "Frames", "frames", False),)
-    input_tips = {"frames": "All frames in one link (Combine Frames joins captures). Attach Intrinsics before "
+    input_tips = {"frames": "All frames in one link (Join joins captures). Attach Intrinsics before "
                             "this sets each capture's camera model and start focal"}
     params_def = (
         ("max_image_size", "Max Image Size", "int",

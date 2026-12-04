@@ -76,8 +76,15 @@ class BakeStore:
 
     def free(self, node_type: str, h: str) -> None:
         for d in (self.final_dir(node_type, h), self.partial_dir(node_type, h)):
-            if d.exists():
-                shutil.rmtree(d)
+            for i in range(20):  # a just-killed worker's files close a moment later on Windows
+                if not d.exists():
+                    break
+                try:
+                    shutil.rmtree(d)
+                except PermissionError:
+                    if i == 19:
+                        raise
+                    time.sleep(0.1 * (i + 1))
 
     def append_history(self, record: dict) -> None:
         self.scene_dir.mkdir(parents=True, exist_ok=True)

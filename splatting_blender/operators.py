@@ -61,7 +61,11 @@ class SPLATTING_OT_free(_NodeOp, bpy.types.Operator):
         tree, node = self.get(context)
         if node is None:
             return {"CANCELLED"}
-        engine.free(tree, node.name)
+        try:
+            engine.free(tree, node.name)
+        except OSError as e:
+            self.report({"ERROR"}, f"Can't delete {node.name}'s bake: {e}")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -197,7 +201,7 @@ class SPLATTING_OT_viewer_show(_NodeOp, bpy.types.Operator):
 
 
 class SPLATTING_OT_new_tree(bpy.types.Operator):
-    """New Splatting tree: Media → Frame Scores → Pick Frames → Combine Frames (+ the Media's photos) → Attach
+    """New Splatting tree: Media → Frame Scores → Pick Frames → Join (Combine Frames, + the Media's photos) → Attach
     Intrinsics → Features → Match → Global Mapper, with Viewers for the frames and the model"""
 
     bl_idname = "splatting.new_tree"
@@ -217,13 +221,13 @@ def build_frames_tree(name: str, media_path: str = "", folder: bool = False, blu
                       window: int = 31):
     """Videos: Frame Scores → Pick Frames, whose Selection is the blur test built from nodes (Sharpness ≥
     blur ratio × Rolling Median of Sharpness); Pick Frames' bake writes the frames. Photos skip the picking;
-    both meet in Combine Frames."""
+    both meet in a Join (named Combine Frames)."""
     tree = bpy.data.node_groups.new(name, engine.TREE_IDNAME)
     spec = {"Media": ("SplattingMediaNode", (0, 0)), "Frame Scores": ("SplattingFrameScoresNode", (300, 0)),
             "Rolling Median": ("SplattingRollingNode", (600, -260)), "Blur Ratio": ("SplattingMathNode", (800, -260)),
             "Sharp Enough": ("SplattingCompareNode", (1000, -200)),
             "Pick Frames": ("SplattingPickFramesNode", (1250, 0)),
-            "Combine Frames": ("SplattingCombineFramesNode", (1560, -60)), "Viewer": ("SplattingViewerNode", (1840, 0))}
+            "Combine Frames": ("SplattingJoinNode", (1560, -60)), "Viewer": ("SplattingViewerNode", (1840, 0))}
     nodes = {}
     for label, (idn, loc) in spec.items():
         n = tree.nodes.new(idn)

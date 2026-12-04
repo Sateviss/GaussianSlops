@@ -30,7 +30,7 @@ class SplattingMediaNode(SplattingNode, bpy.types.Node):
     outputs_def = (("videos", "Videos", "media"), ("photos", "Photos", "frames"))
     output_tips = {
         "videos": "Every video found, with its ffprobe info (size, fps, duration, rotation). Goes to Frame Scores",
-        "photos": "Every photo found, as Frames (one capture per folder). Goes straight to Combine Frames",
+        "photos": "Every photo found, as Frames (one capture per folder). Goes straight to a Join of Frames",
     }
 
     source: bpy.props.EnumProperty(

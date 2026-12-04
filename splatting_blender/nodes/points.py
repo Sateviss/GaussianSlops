@@ -9,11 +9,12 @@ from pathlib import Path
 import bpy
 import numpy as np
 
+from .. import engine
 from ..core import arrays
 from ..core.coords import matrix, scale_of
-from ..core.sfm import outside_box
+from ..core.sfm import capture_groups, outside_box
 from ..engine import NodeError
-from .base import SplattingNode
+from .base import SplattingNode, on_change
 
 
 def keep_mask(h: dict) -> np.ndarray | None:
@@ -29,7 +30,7 @@ def keep_mask(h: dict) -> np.ndarray | None:
 
 def camera_arrays(h: dict, keys: tuple[str, ...]) -> dict:
     """Per-frame arrays from a Cameras file (names, C, R, K, image_ids), only the kept frames when the Cameras come
-    through Select Cameras."""
+    through Filter Cameras."""
     try:
         with np.load(Path(h.get("bake_dir") or "") / h["file"]) as z:
             d = {k: z[k] for k in keys}
@@ -174,16 +175,21 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
     node_type = "filter_points"
     node_version = 1
     inputs_def = (("points", "Points", "points", False), ("selection", "Selection", "array", False))
+    array_inputs = {"selection": "points"}
     input_tips = {"points": "The points to filter",
                   "selection": "Which points to keep (true/false per point), measured on these Points, e.g. "
-                               "Compare: Point Attributes' Reprojection Error ≤ 2. Combine criteria with Boolean Math"}
+                               "Compare: Point Attributes' Reprojection Error ≤ 2. Combine criteria with Boolean "
+                               "Math. A Boolean keeps all (true) or none (false). Unlinked: all"}
     outputs_def = (("points", "Points", "points"),)
     output_tips = {"points": "The kept points (their tracks and colours unchanged). Arrays measured on the input "
                              "Points don't fit these: measure again or filter first"}
-    required_inputs = ("points", "selection")
+    required_inputs = ("points",)
 
     def compute(self, inputs, values):
-        pts, sel = inputs["points"], inputs["selection"]
+        pts, sel = inputs["points"], inputs.get("selection")
+        if not sel:
+            n = element_groups(pts)[0][1]
+            return {"points": pts}, {"kept": f"{n:,} of {n:,} points (no Selection: all)"}
         if sel.get("domain") not in same_points(pts):
             raise NodeError("Selection must be an Array on these Points (measured on the Points linked here)")
         try:
@@ -258,4 +264,287 @@ class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
         return {"points": out}, {}
 
 
-CLASSES = [SplattingPointAttributesNode, SplattingDistanceToCamerasNode, SplattingFilterPointsNode, SplattingSetPointColourNode]
+class SplattingRandomValueNode(SplattingNode, bpy.types.Node):
+    """A random number per point (or per frame of Cameras), as an Array on them: e.g. Boolean with Probability 0.1
+    → Filter Points keeps a random tenth. Each element keeps its value whatever was filtered before (the values
+    are drawn over the whole points file), so a subsample stays put while thresholds change"""
+
+    bl_idname = "SplattingRandomValueNode"
+    bl_label = "Random Value"
+    bl_icon = "MOD_NOISE"
+
+    kind = "LIGHT"
+    node_type = "random_value"
+    node_version = 1
+    inputs_def = (("points", "Points", "points", False), ("cameras", "Cameras", "cameras", False))
+    input_tips = {"points": "Points to give a random value each (link this or Cameras)",
+                  "cameras": "Cameras to give a random value per frame (link this or Points)"}
+    params_def = (
+        ("min", "Min", "float", dict(default=0.0, soft_min=-100.0, soft_max=100.0,
+                                     description="Smallest value (Float: included; Integer: included)")),
+        ("max", "Max", "float", dict(default=1.0, soft_min=-100.0, soft_max=100.0,
+                                     description="Largest value (Float: excluded; Integer: included)")),
+        ("probability", "Probability", "float", dict(default=0.5, min=0.0, max=1.0, subtype="FACTOR",
+                                                     description="Boolean: share of elements that are true")),
+        ("seed", "Seed", "int", dict(default=0, min=0, description="Another seed draws other values")),
+    )
+    outputs_def = (("value", "Value", "array"),)
+    output_tips = {"value": "One random value per point or frame: a Selection in Boolean mode (Filter Points), "
+                            "else a measure for Compare"}
+    hashed_props = ("data_type",)
+
+    def _sync_type(self, context):
+        self.sync_sockets()
+        on_change(self, context)
+
+    data_type: bpy.props.EnumProperty(
+        name="Type", default="BOOL", update=_sync_type,
+        items=[("BOOL", "Boolean", "True with the given Probability: a random subsample"),
+               ("FLOAT", "Float", "Uniform between Min and Max"),
+               ("INT", "Integer", "Whole numbers from Min to Max")])
+
+    def sync_sockets(self):
+        super().sync_sockets()
+        for s in self.inputs:
+            if s.identifier in ("min", "max"):
+                s.enabled = self.data_type != "BOOL"
+            elif s.identifier == "probability":
+                s.enabled = self.data_type == "BOOL"
+
+    def hashed_settings(self, values):
+        out = super().hashed_settings(values)
+        drop = ("min", "max") if self.data_type == "BOOL" else ("probability",)
+        return {k: v for k, v in out.items() if k not in drop}
+
+    def draw_settings(self, context, layout):
+        layout.prop(self, "data_type", text="")
+
+    def compute(self, inputs, values):
+        pts, cams = inputs.get("points"), inputs.get("cameras")
+        linked = [s for s in self.inputs if s.identifier in ("points", "cameras") and s.is_linked]
+        if len(linked) != 1:
+            raise NodeError("link Points or Cameras (one of them)")
+        if not (pts or cams):
+            raise NodeError(f"{linked[0].name}: the linked node has an error")
+        mode = self.data_type
+        dtype = {"BOOL": "bool", "INT": "int", "FLOAT": "float"}[mode]
+        args = (mode, int(values.get("seed", 0)), float(values.get("min", 0.0)), float(values.get("max", 1.0)),
+                float(values.get("probability", 0.5)))  # disabled sockets pass no value
+        if pts:
+            try:
+                with np.load(points_file(pts)) as z:
+                    n = len(z["xyz"])
+            except (OSError, KeyError) as e:
+                raise NodeError(f"can't read the points: {e}") from e
+            out = point_array(pts, "random", dtype, arrays.random_values(n, *args))
+            what = "points"
+        else:
+            names = camera_arrays(cams, ("names",))["names"]
+            v = arrays.random_values(len(names), *args)
+            groups = capture_groups(names)
+            out = arrays.make(cams["hash"], [dict(id=c) for c, _s, _e in groups], [v[s:e] for _c, s, e in groups])
+            what = "frames"
+        got = np.concatenate(arrays.load(out)) if arrays.load(out) else np.zeros(0)
+        if mode == "BOOL":
+            info = f"{int(got.sum()):,} of {len(got):,} {what} true ({got.mean() if len(got) else 0:.1%})"
+        else:
+            info = f"{len(got):,} {what}, {got.min() if len(got) else 0:.4g} … {got.max() if len(got) else 0:.4g}"
+        return {"value": out}, {"values": info}
+
+
+def capture_counts(h: dict) -> list[tuple[str, int]]:
+    """(capture id, frames) in the order Arrays on this handle are grouped: Cameras and Views (their kept frames,
+    sorted by name), Frames and Video Frames (their captures as listed)."""
+    t = h.get("type")
+    if t in ("cameras", "views"):
+        names = camera_arrays(h, ("names",))["names"]
+        return [(c, e - s) for c, s, e in capture_groups(names)]
+    if t in ("frames", "video_frames"):
+        return [(c["id"], len(c["names"]) if "names" in c else int(c.get("n", 0))) for c in h.get("captures", [])]
+    raise NodeError(f"link Cameras, Views, Frames or Video Frames (got {t or 'nothing'})")
+
+
+def element_groups(h: dict) -> list[tuple[str, int]]:
+    """(group id, elements) in the order Arrays on this handle are grouped: Points ("all", kept points), else
+    capture_counts."""
+    if h.get("type") == "points":
+        keep = keep_mask(h)
+        if keep is not None:
+            return [("all", int(keep.sum()))]
+        try:
+            with np.load(points_file(h)) as z:
+                return [("all", len(z["xyz"]))]
+        except (OSError, KeyError) as e:
+            raise NodeError(f"can't read the points: {e}") from e
+    return capture_counts(h)
+
+
+def fill_array(data: dict, single: dict) -> dict:
+    """A single value as an Array on `data`: the value for every element (what Index would number)."""
+    tag = hashlib.sha1(f"{single.get('hash')}|{single.get('value')}|{data.get('hash')}".encode()).hexdigest()[:16]
+    if not data.get("ready", True):
+        return dict(type="array", domain=data.get("hash"), ready=False, hash=f"fill_{tag}", groups=[])
+    groups = element_groups(data)
+    out = arrays.make(data["hash"], [dict(id=c) for c, _n in groups],
+                      [np.full(n, single["value"]) for _c, n in groups])
+    out.update(hash=f"fill_{tag}", ready=True)
+    return out
+
+
+class _DataNode(SplattingNode):
+    """One generic Data input (any link type); the node checks what arrived."""
+
+    old_inputs: tuple[str, ...] = ()  # typed inputs of earlier versions: their links move to Data
+
+    def sync_sockets(self):
+        froms = [l.from_socket for s in self.inputs if s.identifier in self.old_inputs for l in s.links]
+        for s in [s for s in self.inputs if s.identifier in self.old_inputs]:
+            self.inputs.remove(s)
+        super().sync_sockets()
+        if froms:
+            self.id_data.links.new(froms[0], self.inputs["data"])
+
+    def data(self, inputs=None) -> dict:
+        sock = self.inputs.get("data")
+        if sock is None or not sock.is_linked:
+            raise NodeError("link something to Data")
+        if inputs is None:
+            inputs = engine.result(self).inputs or {}
+        h = inputs.get("data")
+        if not h:
+            raise NodeError("Data: the linked node has no result yet")
+        return h
+
+
+class SplattingIndexNode(_DataNode, bpy.types.Node):
+    """The position of each element as Arrays, like Geometry Nodes' Index: 0, 1, 2, … over all points or frames,
+    and restarting for each capture. With Math (Modulo) and Compare it picks every N-th frame (Filter Cameras,
+    Pick Frames) or the held-out frames (Train Splats)"""
+
+    bl_idname = "SplattingIndexNode"
+    bl_label = "Index"
+    bl_icon = "LINENUMBERS_ON"
+
+    kind = "LIGHT"
+    node_type = "index"
+    node_version = 2  # 2: one Data input instead of Points / Cameras / Views
+    old_inputs = ("points", "cameras", "views")
+    inputs_def = (("data", "Data", "any", False),)
+    input_tips = {"data": "What to number: Points, Cameras (their kept frames, sorted by name), Views, Frames or "
+                          "Video Frames"}
+    outputs_def = (("index", "Index", "array"), ("capture_index", "Index in Capture", "array"))
+    output_tips = {"index": "0, 1, 2, … over all elements (frames sorted by name)",
+                   "capture_index": "Restarts at 0 for each capture (points: the same as Index). Modulo N = 0 "
+                                    "→ every N-th frame of each video"}
+
+    def compute(self, inputs, values):
+        h = self.data(inputs)
+        if h.get("type") == "points":
+            n = element_groups(h)[0][1]
+            idx = np.arange(n, dtype=np.int64)
+            outs = {k: arrays.make(h["hash"], [dict(id="all")], [idx]) for k in ("index", "capture_index")}
+            return outs, {"elements": f"{n:,} points"}
+        counts = capture_counts(h)
+        defs = [dict(id=c) for c, _n in counts]
+        starts = np.cumsum([0] + [n for _c, n in counts])
+        index = [np.arange(s, s + n, dtype=np.int64) for s, (_c, n) in zip(starts, counts)]
+        in_cap = [np.arange(n, dtype=np.int64) for _c, n in counts]
+        outs = {"index": arrays.make(h["hash"], defs, index), "capture_index": arrays.make(h["hash"], defs, in_cap)}
+        return outs, {"elements": f"{int(starts[-1]):,} frames in {len(counts)} captures"}
+
+
+class SplattingCaptureSelectionNode(_DataNode, bpy.types.Node):
+    """Yes for the frames of the captures picked in the dropdown (none picked: all), as a Selection: Select
+    Cameras keeps those frames, Pick Frames picks only from them, Train Splats' Held Out holds them out. Boolean
+    Math combines it with other selections (And: every 3rd frame of these captures)"""
+
+    bl_idname = "SplattingCaptureSelectionNode"
+    bl_label = "Capture Selection"
+    bl_icon = "FILE_FOLDER"
+
+    kind = "LIGHT"
+    node_type = "capture_selection"
+    node_version = 2  # 2: one Data input instead of Cameras / Views
+    old_inputs = ("cameras", "views")
+    inputs_def = (("data", "Data", "any", False),)
+    input_tips = {"data": "Whose frames to mark: Cameras, Views, Frames or Video Frames"}
+    outputs_def = (("selection", "Selection", "array"),)
+    output_tips = {"selection": "True for the frames of the picked captures, per frame of the linked data"}
+    hashed_props = ("captures",)
+
+    captures: bpy.props.StringProperty(
+        name="Captures", default="", update=on_change,
+        description="Capture folders to select (picked in the dropdown; comma-separated); empty = all")
+
+    def choice_items(self, prop):
+        return [(c, f"{c} ({n:,} frames)") for c, n in capture_counts(self.data())]
+
+    def compute(self, inputs, values):
+        h = self.data(inputs)
+        counts = capture_counts(h)
+        want = {c.strip() for c in self.captures.split(",") if c.strip()}
+        unknown = sorted(want - {c for c, _n in counts})
+        if unknown:
+            raise NodeError(f"no capture {', '.join(unknown)} in the input")
+        vals = [np.full(n, not want or c in want) for c, n in counts]
+        n = sum(int(v.sum()) for v in vals)
+        out = arrays.make(h["hash"], [dict(id=c) for c, _n in counts], vals)
+        return {"selection": out}, {"selected": f"{n:,} of {sum(m for _c, m in counts):,} frames"}
+
+    def draw_settings(self, context, layout):
+        from .choices import draw_choices
+
+        draw_choices(layout, self, "captures", "captures")
+
+
+def add_capture_selection(tree, source, captures: str, location=(0.0, 0.0), selection=None):
+    """Capture Selection of `source` (an output socket) for `captures` (comma-separated), ANDed with an existing
+    `selection` socket. Returns the resulting Selection socket (rewrites saved Filter Cameras)."""
+    x, y = location
+    cs = tree.nodes.new("SplattingCaptureSelectionNode")
+    cs.location, cs.captures = (x - 440, y), captures
+    tree.links.new(source, cs.inputs["data"])
+    out = cs.outputs[0]
+    if selection is not None:
+        b = tree.nodes.new("SplattingBooleanMathNode")
+        b.operation, b.location = "AND", (x - 200, y)
+        tree.links.new(out, next(s for s in b.inputs if s.identifier == "a"))
+        tree.links.new(selection, next(s for s in b.inputs if s.identifier == "b"))
+        out = b.outputs[0]
+    return out
+
+
+def add_every_nth(tree, source, every: int, offset: int = 0, invert: bool = False, per_capture: bool = True,
+                  location=(0.0, 0.0), selection=None):
+    """Index → Math Modulo `every` → Compare = `offset` (→ Boolean Math Not if `invert`; AND with an existing
+    `selection` socket first): the generic node chain for "every N-th element". `source` = the output socket
+    (Points, Cameras, Views, Frames or Video Frames) to number. Returns the output socket of the resulting Selection. Used to rewrite
+    saved trees whose Filter Cameras / Train Splats had every-N-th settings of their own."""
+    x, y = location
+    idx = tree.nodes.new("SplattingIndexNode")
+    idx.location = (x - 640, y)
+    tree.links.new(source, idx.inputs["data"])
+    mod = tree.nodes.new("SplattingMathNode")
+    mod.operation, mod.location = "MODULO", (x - 440, y)
+    tree.links.new(idx.outputs["capture_index" if per_capture else "index"],
+                   next(s for s in mod.inputs if s.identifier == "a"))
+    next(s for s in mod.inputs if s.identifier == "b").default_value = float(every)
+    cmp_ = tree.nodes.new("SplattingCompareNode")
+    cmp_.operation, cmp_.location = "EQUAL", (x - 240, y)
+    tree.links.new(mod.outputs[0], next(s for s in cmp_.inputs if s.identifier == "a"))
+    next(s for s in cmp_.inputs if s.identifier == "b").default_value = float(offset)
+    out = cmp_.outputs[0]
+    for op, other in (("AND", selection), ("NOT", None) if invert else (None, None)):
+        if op is None or (op == "AND" and other is None):
+            continue
+        b = tree.nodes.new("SplattingBooleanMathNode")
+        b.operation, b.location = op, (x - 60, y)
+        tree.links.new(out, next(s for s in b.inputs if s.identifier == "a"))
+        if other is not None:
+            tree.links.new(other, next(s for s in b.inputs if s.identifier == "b"))
+        out = b.outputs[0]
+    return out
+
+
+CLASSES = [SplattingIndexNode, SplattingCaptureSelectionNode, SplattingPointAttributesNode, SplattingDistanceToCamerasNode, SplattingFilterPointsNode, SplattingSetPointColourNode,
+           SplattingRandomValueNode]

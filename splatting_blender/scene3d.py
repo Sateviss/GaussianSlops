@@ -1,5 +1,6 @@
 """Viewer objects in the 3D viewport (BLENDER_PLAN.md §7 Utility, §8): Cameras → one mesh of frustums, Points →
-a native PointCloud object carrying every per-point value as an attribute. Filtered Points show only the points they
+a native PointCloud object carrying every per-point value as an attribute; Splats → Blender's own Gaussian splats
+(a point cloud of type 3D Gaussian Splat, all SH bands). Filtered Points show only the points they
 keep. Colour: the points' own, or Set Point Colour's (`colour` in the handle), or one of the Arrays linked to the
 same Viewer and measured on the Points (blue → yellow over its 1st–99th percentile); those Arrays are attributes too.
 
@@ -31,13 +32,13 @@ _npz: dict = {}
 
 
 def load_npz(h: dict) -> dict:
-    """The handle's file as arrays. Cameras through Select Cameras: only the kept frames (every per-frame array)."""
+    """The handle's file as arrays. Cameras through Filter Cameras: only the kept frames (every per-frame array)."""
     path = Path(h.get("bake_dir") or "") / h["file"]
     key = (str(path), h.get("hash"))
     if key not in _npz:
         with np.load(path) as z:
             d = {k: z[k] for k in z.files}
-        keep = keep_of(h) if h.get("type") == "cameras" else None
+        keep = keep_of(h) if h.get("type") in CAMERA_TYPES else None
         if keep is not None:
             d = {k: (v[keep] if v.ndim and len(v) == len(keep) else v) for k, v in d.items()}
         _npz[key] = d
@@ -111,6 +112,19 @@ def camera_index(h: dict, label: str | None, index: int) -> int:
     return max(0, min(index, len(names) - 1))
 
 
+CAMERA_TYPES = ("cameras", "views")  # handles with a cameras.npz (Views: frames + their cameras)
+
+
+def image_path(h: dict, name: str) -> Path:
+    """The image file of the frame `name` (`<capture>/<file>`) of Cameras (their image root) or Views (their frames)."""
+    if h.get("type") == "views":
+        cap, _, file = name.rpartition("/")
+        c = next((c for c in h.get("captures", []) if c["id"] == cap), None)
+        if c is not None:
+            return Path(h.get("bake_dir") or "") / c["dir"] / file
+    return Path(h.get("image_root") or "") / name
+
+
 def look_through(name: str, h: dict, k: int):
     """A Blender camera at frame k of the Cameras with COLMAP's intrinsics (no distortion: Blender cameras have
     none) and the frame's original image as its background image, which Blender draws in camera view behind the
@@ -137,7 +151,7 @@ def look_through(name: str, h: dict, k: int):
     cam.clip_start, cam.clip_end = 1e-3 * extent, 100 * extent
     _orient(obj, h, m)
     obj["splatting_cameras"], obj["splatting_frame"] = cameras_file(h), int(k)
-    path = Path(h.get("image_root") or "") / str(z["names"][k])
+    path = image_path(h, str(z["names"][k]))
     img = bpy.data.images.get(name)
     if img is None:
         img = bpy.data.images.load(str(path), check_existing=False)
@@ -308,6 +322,11 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
     ref = load_npz(cameras)["C"] if cameras else xyz
     radius = 0.0015 * spread(ref) * size
     pc = bpy.data.pointclouds.new(name)
+    if n == 0:  # an empty set (a filter that kept nothing): an empty cloud, no attributes to write
+        pc.materials.append(_points_material())
+        obj = _replace(name, pc)
+        _orient(obj, h)
+        return obj
     pc.resize(n)
     pc.attributes["position"].data.foreach_set("vector", xyz.ravel())
     rad = pc.attributes.get("radius") or pc.attributes.new("radius", "FLOAT", "POINT")
@@ -336,6 +355,58 @@ def show_points(name: str, h: dict, size: float = 1.0, cameras: dict | None = No
         a = pc.attributes.get(key) or pc.attributes.new(key, kind, "POINT")
         a.data.foreach_set("value", arr[order].astype(np.int32 if kind == "INT" else np.float32))
     pc.materials.append(_points_material())
+    obj = _replace(name, pc)
+    _orient(obj, h)
+    return obj
+
+
+DOT_MIN_OPACITY = 0.1  # Show as Dots leaves out the nearly transparent Gaussians
+
+
+def show_splats(name: str, h: dict, dots: bool = False, cameras: dict | None = None):
+    """Blender's own Gaussian splats: a point cloud of type 3D Gaussian Splat with the attributes its SPZ importer
+    writes (position, scale σ, rotation w x y z, `radiance:base` = SH degree-0 RGB + opacity, `radiance:sh_<k>` =
+    the higher SH coefficients), read from the splats' PLY. `dots`: a plain point cloud instead (one small dot per
+    Gaussian with opacity ≥ DOT_MIN_OPACITY, coloured by its view-independent colour, sized like Points), far
+    lighter to draw and to select in."""
+    from .core import splats as splat_files
+
+    path = Path(h.get("bake_dir") or "") / (h.get("ply") or h["file"])
+    if dots:
+        z = splat_files.read_dots(path)
+        sel = z["opacity"] >= DOT_MIN_OPACITY
+        xyz, rgb = z["position"][sel], z["rgb"][sel]
+        n = len(xyz)
+        pc = bpy.data.pointclouds.new(name)
+        pc.resize(n)
+        pc.attributes["position"].data.foreach_set("vector", np.ascontiguousarray(xyz, np.float32).ravel())
+        ref = load_npz(cameras)["C"] if cameras else xyz
+        rad = pc.attributes.get("radius") or pc.attributes.new("radius", "FLOAT", "POINT")
+        rad.data.foreach_set("value", np.full(n, 0.0015 * spread(ref), np.float32))
+        col = pc.attributes.new("Col", "BYTE_COLOR", "POINT")
+        col.data.foreach_set("color_srgb", np.c_[rgb, np.ones(n)].astype(np.float32).ravel())
+        op = pc.attributes.new("opacity", "FLOAT", "POINT")
+        op.data.foreach_set("value", z["opacity"][sel].astype(np.float32))
+        pc.materials.append(_points_material())
+        obj = _replace(name, pc)
+        _orient(obj, h)
+        return obj
+    z = splat_files.read(path)
+    n = len(z["position"])
+    pc = bpy.data.pointclouds.new(name)
+    pc.resize(n)
+    pc.type = "GAUSSIAN_SPLAT"
+
+    def put(key, kind, values, prop):
+        a = pc.attributes.get(key) or pc.attributes.new(key, kind, "POINT")
+        a.data.foreach_set(prop, np.ascontiguousarray(values, np.float32).ravel())
+
+    put("position", "FLOAT_VECTOR", z["position"], "vector")
+    put("scale", "FLOAT_VECTOR", z["scale"], "vector")
+    put("rotation", "QUATERNION", z["rotation"], "value")
+    put("radiance:base", "FLOAT4", np.c_[z["sh0"], z["opacity"]], "vector")
+    for k in range(z["shN"].shape[1]):
+        put(f"radiance:sh_{k}", "FLOAT_VECTOR", z["shN"][:, k], "vector")
     obj = _replace(name, pc)
     _orient(obj, h)
     return obj
@@ -417,20 +488,23 @@ def show_markers(name: str, h: dict) -> list:
 
 
 def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = False,
-         look: tuple[str | None, int] | None = None, frustums: bool = True) -> list[str]:
+         look: tuple[str | None, int] | None = None, frustums: bool = True, splat_dots: bool = False) -> list[str]:
     """Build/refresh the 3D objects of a viewer's links; remove its objects for links that are gone. Returns the
     object names. Every call resets each object's placement and visibility; the data is rebuilt when its inputs
     or the colour setting change. `colour_by_array`: colour points by the first linked Array measured on them.
     `look` = (shown item label, Item number): also a camera looking through that frame of the first Cameras.
-    `frustums` off: Cameras get no frustum mesh (only the look-through camera, if any)."""
-    cams = next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
+    `frustums` off: Cameras get no frustum mesh (only the look-through camera, if any). `splat_dots`: Splats as
+    plain dots instead of Gaussian splats."""
+    # The first Cameras with frames (an empty set has none to look through or size points by).
+    cams = next((h for _n, h in entries if h.get("type") in CAMERA_TYPES and h.get("ready") and h.get("n") != 0),
+                None)
     keep = []
     if look is not None and cams is not None:
         keep.append(look_through(f"{prefix}: camera", cams, camera_index(cams, *look)).name)
     for name, h in entries:
-        if not h.get("ready") or h.get("type") not in ("cameras", "points", "markers"):
+        if not h.get("ready") or h.get("type") not in (*CAMERA_TYPES, "points", "markers", "splats"):
             continue
-        if h["type"] == "cameras" and not frustums:
+        if h["type"] in CAMERA_TYPES and not frustums:
             continue
         obj_name = f"{prefix}: {name}"
         keep.append(obj_name)
@@ -441,15 +515,18 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
             continue
         extra = point_arrays(h, entries) if h["type"] == "points" else []
         sig = "|".join([h.get("hash", ""), *(a.get("hash", "") for _n, a in entries if arrays.is_array(a))]
-                       + ([f"c{int(colour_by_array)}"] if h["type"] == "points" else []))
+                       + ([f"c{int(colour_by_array)}"] if h["type"] == "points" else [])
+                       + ([f"d{int(splat_dots)}"] if h["type"] == "splats" else []))
         obj = bpy.data.objects.get(obj_name)
         if obj is not None and obj.get("splatting_hash") == sig:
             _orient(obj, h)  # same data: only put it back where the Viewer shows it
-            if h["type"] == "cameras":
+            if h["type"] in CAMERA_TYPES:
                 obj["splatting_cameras"] = cameras_file(h)
             continue
-        if h["type"] == "cameras":
+        if h["type"] in CAMERA_TYPES:
             obj = show_cameras(obj_name, h)
+        elif h["type"] == "splats":
+            obj = show_splats(obj_name, h, dots=splat_dots, cameras=cams)
         else:
             obj = show_points(obj_name, h, cameras=cams, extra=extra, colour_by=0 if colour_by_array else -1)
         obj["splatting_hash"] = sig

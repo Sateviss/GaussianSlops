@@ -162,3 +162,15 @@ def to_files(h: dict, folder: Path) -> dict:
     np.savez(folder / name, **{f"g{i}": a for i, a in enumerate(h["values"])})
     groups = [dict(g, file=name, key=f"g{i}") for i, g in enumerate(h["groups"])]
     return {**{k: v for k, v in h.items() if k != "values"}, "groups": groups, "bake_dir": str(folder)}
+
+
+def random_values(n: int, mode: str, seed: int, lo: float, hi: float, probability: float) -> np.ndarray:
+    """`n` random values from `seed`: floats uniform in [lo, hi), whole numbers in [lo, hi] (both ends included),
+    or true with `probability`. The same seed gives the same values."""
+    rng = np.random.default_rng(int(seed))
+    if mode == "BOOL":
+        return rng.random(n) < probability
+    if mode == "INT":
+        a, b = int(np.floor(min(lo, hi))), int(np.floor(max(lo, hi)))
+        return rng.integers(a, b + 1, n)
+    return lo + (hi - lo) * rng.random(n)

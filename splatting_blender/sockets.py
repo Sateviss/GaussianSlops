@@ -10,6 +10,8 @@ LINK_TYPES = {
     "database": ("Database", "Database", (0.55, 0.40, 0.75, 1.0)),
     "pairs": ("Pairs", "Pairs", (0.70, 0.45, 0.80, 1.0)),
     "cameras": ("Cameras", "Cameras", (0.30, 0.55, 0.90, 1.0)),
+    # Frames and their cameras in one link (one bake: the images and a COLMAP model whose cameras match them).
+    "views": ("Views", "Views", (0.20, 0.70, 0.95, 1.0)),
     "points": ("Points", "Points", (0.90, 0.35, 0.40, 1.0)),
     "markers": ("Markers", "Markers", (0.95, 0.80, 0.20, 1.0)),
     "planes": ("Planes", "Planes", (0.55, 0.85, 0.90, 1.0)),
@@ -19,6 +21,7 @@ LINK_TYPES = {
     "neighbours": ("Neighbours", "Neighbours", (0.65, 0.55, 0.45, 1.0)),
     "training_set": ("TrainingSet", "Training Set", (0.35, 0.80, 0.80, 1.0)),
     "splats": ("Splats", "Splats", (0.95, 0.45, 0.75, 1.0)),
+    "environment": ("Environment", "Environment", (0.95, 0.75, 0.55, 1.0)),
     "scene": ("Scene", "Scene", (1.00, 1.00, 1.00, 1.0)),
     # One number per element of a domain (every decoded video frame, every point, …), see core/arrays.py.
     "array": ("Array", "Array", (0.63, 0.63, 0.63, 1.0)),

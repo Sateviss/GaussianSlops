@@ -89,6 +89,9 @@ class SplattingNode:
     hashed_props: tuple = ()
     perf_props: tuple = ()  # (property, preference key or None)
     required_inputs: tuple = ()
+    # Array input → the data input whose elements it covers: a single value linked there (e.g. a Boolean) becomes
+    # an Array of that value on the data, one per element.
+    array_inputs: dict = {}
     inputs_def: tuple = ()  # (identifier, label, link type, multi)
     params_def: tuple = ()  # (identifier, label, "float"/"int"/"bool", property options incl. default;
     #                          array=True: also takes an Array, per element)
@@ -158,9 +161,19 @@ class SplattingNode:
                 s.display_shape = shape_for(s.bl_idname)
                 self.inputs.move(len(self.inputs) - 1, k)
 
+    def remove_obsolete_sockets(self):
+        """Sockets a saved node has that its class no longer defines (with their links)."""
+        want_in = {i[0] for i in self.inputs_def} | {p[0] for p in self.params_def}
+        want_out = {o[0] for o in self.outputs_def}
+        for socks, want in ((self.inputs, want_in), (self.outputs, want_out)):
+            for sock in [s for s in socks if s.identifier not in want]:
+                socks.remove(sock)
+
     def sync_sockets(self):
         """Socket names and tooltips from the class definition (also run on file load, so saved trees pick
-        up renamed labels and new tooltips, and new outputs)."""
+        up renamed labels and new tooltips, and gained or dropped sockets)."""
+        self.remove_obsolete_sockets()
+        self.add_missing_inputs()
         self.add_missing_outputs()
         want_in = {i[0]: (i[1], self.input_tips.get(i[0], "")) for i in self.inputs_def}
         want_in.update({p[0]: (p[1], p[3].get("description", "")) for p in self.params_def})
@@ -193,6 +206,16 @@ class SplattingNode:
             v = plain(getattr(self, prop))
             out[prop] = defaults.get(pref_key, v) if (pref_key and not v) else v
         return out
+
+    def fill_arrays(self, inputs: dict) -> dict:
+        """Single values on the array_inputs as Arrays on their data (left as they are while it is unlinked)."""
+        for sid, data_id in self.array_inputs.items():
+            h, data = inputs.get(sid), inputs.get(data_id)
+            if h and "value" in h and data:
+                from .points import fill_array
+
+                inputs = {**inputs, sid: fill_array(data, h)}
+        return inputs
 
     def convert_inputs(self, inputs: dict) -> dict:
         return inputs

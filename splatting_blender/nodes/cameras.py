@@ -17,8 +17,14 @@ from ..core.sfm import (auto_upright, camera_jumps, capture_groups, format_range
                         parse_ranges, scene_size, tag_frame)
 from .. import engine
 from ..engine import NodeError
+from ..sockets import value_socket
 from .base import SplattingNode, on_change
 from .points import camera_arrays, keep_mask, points_file
+
+# Sockets of removed parameters stay registered, so trees saved with them load with readable values that
+# sync_sockets migrates (an unregistered socket class loads as NodeSocketUndefined, its value gone).
+for _kind, _owner in (("int", "select_cameras_every"), ("int", "select_cameras_offset"), ("float", "scale_size_mm")):
+    value_socket(_kind, owner=_owner)
 
 
 def load_cameras(h: dict) -> dict:
@@ -140,43 +146,92 @@ class SplattingPickCamerasNode(SplattingNode, bpy.types.Node):
             op.tree, op.node, op.source = self.id_data.name, self.name, source
 
 
+def with_keep(cams: dict, keep: np.ndarray) -> dict:
+    """These Cameras with a kept-frame mask over their file (all frames, whatever was selected before)."""
+    tag = hashlib.sha1(f"{cams['hash']}|{np.packbits(keep).tobytes().hex()}".encode()).hexdigest()[:16]
+    out = {k: v for k, v in cams.items() if k not in ("hash", "ready", "domain", "aliases")}
+    src = cams.get("source", cams["hash"])  # the unselected Cameras the mask runs over
+    out.update(n=int(keep.sum()), source=src, keep=dict(type="array", domain=src, dtype="bool",
+                                                        hash=f"keep_{tag}", groups=[dict(id="all", n=len(keep))],
+                                                        values=[keep]))
+    return out
+
+
 class SplattingSelectCamerasNode(SplattingNode, bpy.types.Node):
-    """Keep a subset of the frames: by Selection, by capture, every N-th. Instant: the same Cameras with a
+    """Keep the frames the Selection marks: e.g. Index → Math Modulo 3 → Compare = 0 for every 3rd frame of each
+    capture, Capture Selection for some captures (Boolean Math And combines them), Random Value, Pick Cameras. Instant: the same Cameras with a
     kept-frame mask (like Filter Points), which the Viewer and every node reading Cameras honour; baked nodes work
     on the model with only those frames"""
 
     bl_idname = "SplattingSelectCamerasNode"
-    bl_label = "Select Cameras"
+    bl_label = "Filter Cameras"
     bl_icon = "FILTER"
 
     kind = "LIGHT"
     node_type = "select_cameras"
-    node_version = 1
+    node_version = 3  # 2: every N-th / offset / invert are Index → Math → Compare (→ Boolean Math) nodes
+    # 3: Captures is a Capture Selection node
     inputs_def = (("cameras", "Cameras", "cameras", False), ("selection", "Selection", "array", False))
+    array_inputs = {"selection": "cameras"}
     input_tips = {"cameras": "The Cameras to take frames from",
-                  "selection": "Optional: frames to keep (true/false per frame, measured on these Cameras), e.g. "
-                               "Pick Cameras, or Find Lost Cameras → Compare → Boolean Math Not"}
-    params_def = (("every", "Every N-th", "int",
-                   dict(default=1, min=1, soft_max=30,
-                        description="Keep every N-th frame of each capture (1 = all; 3 = every 3rd, e.g. the "
-                                    "PatchMatch subset)")),
-                  ("offset", "Offset", "int",
-                   dict(default=0, min=0, soft_max=30,
-                        description="Which frame of each N to keep (0 = the first)")))
+                  "selection": "Frames to keep (true/false per frame, measured on these Cameras), e.g. Index → "
+                               "Math Modulo 3 → Compare = 0 (every 3rd frame of each capture), Capture Selection, "
+                               "Random Value, Pick Cameras, or Find Lost Cameras → Compare → Boolean Math Not. "
+                               "A Boolean keeps all (true) or none (false). Unlinked: all"}
     outputs_def = (("cameras", "Cameras", "cameras"),)
     output_tips = {"cameras": "The kept frames. Arrays measured on the input Cameras don't fit these: measure "
                               "again, or select first"}
     required_inputs = ("cameras",)
-    hashed_props = ("captures", "invert")
 
-    captures: bpy.props.StringProperty(
-        name="Captures", default="", update=on_change,
-        description="Capture folders to keep, comma-separated (e.g. \"phone/20261130_110811\"); empty = all. The "
-                    "node lists the captures it has")
-    invert: bpy.props.BoolProperty(
-        name="Invert", default=False, update=on_change,
-        description="Keep the other frames instead (e.g. every 8th inverted = the frames left after holding out "
-                    "every 8th)")
+    def sync_sockets(self):
+        # Saved with a Captures text of its own: a Capture Selection node, ANDed into the Selection.
+        caps = self.get("captures")
+        if caps is not None:
+            del self["captures"]
+            cams = next((s for s in self.inputs if s.identifier == "cameras"), None)
+            sel = next((s for s in self.inputs if s.identifier == "selection"), None)
+            if str(caps).strip() and cams is not None and cams.links and sel is not None:
+                from .points import add_capture_selection
+
+                prev = sel.links[0].from_socket if sel.links else None
+                out = add_capture_selection(self.id_data, cams.links[0].from_socket, str(caps),
+                                            location=(self.location.x, self.location.y - 420), selection=prev)
+                for l in list(sel.links):
+                    self.id_data.links.remove(l)
+                self.id_data.links.new(out, sel)
+        # Saved with Every N-th / Offset sockets and an Invert switch of its own: the same rule as nodes.
+        old = {s.identifier: s for s in self.inputs if s.identifier in ("every", "offset")}
+        if old:
+            def stored(sock, default):
+                v = getattr(sock, "default_value", None)  # its socket class is gone: read the stored property
+                if v is None:
+                    try:
+                        v = sock["default_value"]
+                    except (KeyError, TypeError):
+                        v = default
+                return int(v)
+
+            every = stored(old["every"], 1) if "every" in old else 1
+            offset = stored(old["offset"], 0) if "offset" in old else 0
+            invert = bool(self.get("invert", False))
+            for sock in old.values():
+                self.inputs.remove(sock)
+            if every > 1 or invert:
+                from .points import add_every_nth
+
+                cams = next((s for s in self.inputs if s.identifier == "cameras"), None)
+                sel = next((s for s in self.inputs if s.identifier == "selection"), None)
+                src = cams.links[0].from_socket if cams is not None and cams.links else None
+                prev = sel.links[0].from_socket if sel is not None and sel.links else None
+                if src is not None and sel is not None:
+                    out = add_every_nth(self.id_data, src, max(every, 1), offset % max(every, 1), invert,
+                                        location=(self.location.x, self.location.y - 260), selection=prev)
+                    for l in list(sel.links):
+                        self.id_data.links.remove(l)
+                    self.id_data.links.new(out, sel)
+            if "invert" in self:
+                del self["invert"]
+        super().sync_sockets()
 
     def compute(self, inputs, values):
         from ..core.sfm import select_frames
@@ -203,30 +258,15 @@ class SplattingSelectCamerasNode(SplattingNode, bpy.types.Node):
                 raise NodeError("Selection must be yes/no: turn the measure into one with Compare")
             if len(a) != len(names):
                 raise NodeError(f"Selection has {len(a)} values for {len(names)} frames")
-        caps = {c.strip() for c in self.captures.split(",") if c.strip()}
-        try:
-            mask = select_frames(names, a, caps, int(values["every"]), int(values["offset"]), self.invert)
-        except ValueError as e:
-            raise NodeError(str(e)) from e
+        mask = select_frames(names, a)
         keep = np.zeros(len(all_names), bool)
         keep[idx[mask]] = True
-        tag = hashlib.sha1(f"{cams['hash']}|{np.packbits(keep).tobytes().hex()}".encode()).hexdigest()[:16]
-        out = {k: v for k, v in cams.items() if k not in ("hash", "ready", "domain", "aliases")}
-        src = cams.get("source", cams["hash"])  # the unselected Cameras the mask runs over
-        out.update(n=int(keep.sum()), source=src, keep=dict(type="array", domain=src, dtype="bool",
-                                                hash=f"keep_{tag}", groups=[dict(id="all", n=len(keep))],
-                                                values=[keep]))
+        out = with_keep(cams, keep)
         info = {"kept": f"{int(mask.sum()):,} of {len(names):,} frames"}
         groups = capture_groups(names)
         info["captures"] = ", ".join(f"{c} ({int(mask[s:e].sum())}/{e - s})" for c, s, e in groups[:6]) + \
             (f" … {len(groups) - 6} more" if len(groups) > 6 else "")
-        if not mask.any():
-            raise NodeError("no frames left")
         return {"cameras": out}, info
-
-    def draw_settings(self, context, layout):
-        layout.prop(self, "captures")
-        layout.prop(self, "invert")
 
 
 class SPLATTING_OT_pick_cameras_add(bpy.types.Operator):
@@ -302,13 +342,14 @@ class SplattingRegisterImagesNode(SplattingNode, bpy.types.Node):
     node_version = 1
     inputs_def = (("database", "Database", "database", False), ("cameras", "Cameras", "cameras", False),
                   ("points", "Points", "points", False), ("selection", "Selection", "array", False))
+    array_inputs = {"selection": "cameras"}
     input_tips = {"database": "Match's database (the one the mapper used)",
                   "cameras": "The model's Cameras (a mapper's, or an earlier Register Images')",
                   "points": "Optional: the model's Points; Filter Points of them = register against the kept "
                             "points only (the others are deleted from the model)",
                   "selection": "Optional: frames to drop and register again (bool Array on these Cameras), e.g. "
-                               "Find Lost Cameras: Jump > 0.1 and Points Seen < 200. Without it, only frames no "
-                               "model has are registered"}
+                               "Find Lost Cameras: Jump > 0.1 and Points Seen < 200; a Boolean true = all. Unlinked: "
+                               "none (only frames no model has are registered)"}
     outputs_def = (("cameras", "Cameras", "cameras"), ("points", "Points", "points"))
     output_tips = {"cameras": "The model with the frames registered again (dropped ones that failed are left out)",
                    "points": "Its points, with the new frames' points triangulated"}
@@ -588,8 +629,16 @@ class SplattingAlignNode(_CoordsNode, bpy.types.Node):
                                       "Several: the plane through them, z towards their faces")])
     target: bpy.props.PointerProperty(type=bpy.types.Object, name="Empty", update=on_change,
                                       description="The Empty that marks the new origin and axes")
-    marker_ids: bpy.props.StringProperty(name="Markers", default="", update=on_change,
-                                         description="Marker ids to use, e.g. \"3, 7\" (empty: all triangulated)")
+    marker_ids: bpy.props.StringProperty(
+        name="Markers", default="", update=on_change,
+        description="Marker ids to use (picked in the dropdown; comma-separated); empty = all triangulated")
+
+    def choice_items(self, prop):
+        h = (engine.result(self).inputs or {}).get("markers")
+        if not h:
+            raise NodeError("link Detect Markers' Markers to list them")
+        z = load_markers(h)
+        return [(str(int(i)), f"#{int(i)} ({int(np.min(v)):,} views)") for i, v in zip(z["ids"], z["views"])]
 
     def hashed_settings(self, values):
         out = super().hashed_settings(values)
@@ -625,7 +674,9 @@ class SplattingAlignNode(_CoordsNode, bpy.types.Node):
             op = row.operator("splatting.place_empty", text="", icon="EMPTY_AXIS")
             op.tree, op.node = self.id_data.name, self.name
         else:
-            layout.prop(self, "marker_ids")
+            from .choices import draw_choices
+
+            draw_choices(layout, self, "marker_ids", "markers")
 
 
 class SplattingScaleNode(_CoordsNode, bpy.types.Node):
@@ -655,8 +706,16 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
         name="Mode", default="MARKERS", update=on_change,
         items=[("MARKERS", "Markers", "The average measured marker side becomes the printed size: metres"),
                ("FACTOR", "Factor", "Multiply all sizes by a number")])
-    marker_ids: bpy.props.StringProperty(name="Markers", default="", update=on_change,
-                                         description="Marker ids to measure, e.g. \"3, 7\" (empty: all triangulated)")
+    marker_ids: bpy.props.StringProperty(
+        name="Markers", default="", update=on_change,
+        description="Marker ids to measure (picked in the dropdown; comma-separated); empty = all triangulated")
+
+    def choice_items(self, prop):
+        h = (engine.result(self).inputs or {}).get("markers")
+        if not h:
+            raise NodeError("link Detect Markers' Markers to list them")
+        z = load_markers(h)
+        return [(str(int(i)), f"#{int(i)} ({int(np.min(v)):,} views)") for i, v in zip(z["ids"], z["views"])]
 
     def hashed_settings(self, values):
         out = super().hashed_settings(values)
@@ -713,7 +772,9 @@ class SplattingScaleNode(_CoordsNode, bpy.types.Node):
     def draw_settings(self, context, layout):
         layout.prop(self, "mode", expand=True)
         if self.mode == "MARKERS":
-            layout.prop(self, "marker_ids")
+            from .choices import draw_choices
+
+            draw_choices(layout, self, "marker_ids", "markers")
 
 
 def _length(v: float) -> str:
@@ -788,9 +849,10 @@ _watched: dict = {}
 
 @bpy.app.handlers.persistent
 def on_depsgraph_update(scene, depsgraph):
-    """An Empty used by an Align node moved: re-evaluate (object pointers give no update callback)."""
+    """An Empty used by a node (Align, Environment from Splats) moved: re-evaluate (object pointers give no update
+    callback)."""
     targets = {n.target.name for t in engine.splatting_trees() for n in t.nodes
-               if getattr(n, "bl_idname", "") == "SplattingAlignNode" and n.target}
+               if isinstance(getattr(n, "target", None), bpy.types.Object)}
     if not targets:
         return
     for u in depsgraph.updates:

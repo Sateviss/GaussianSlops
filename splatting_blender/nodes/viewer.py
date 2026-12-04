@@ -5,7 +5,9 @@ Frames → the images; Video Frames and Media → frames grabbed with ffmpeg; Ar
 array and group, stacked in link order, drawn by the worker's Python with matplotlib in the background
 (`python -m splatting_worker --plot`, cached per set of arrays); a single Array whose bake made plots shows
 those. Arrays and numbers are also summarised on the node. Cameras and Points become objects in the 3D viewport
-(scene3d.py); a matched Database shows its match-matrix plot. Splats come with their milestone.
+(scene3d.py); a matched Database shows its match-matrix plot; Depth Maps go to the Image Editor coloured (near =
+warm, far = cool). Several image inputs (Frames, Depth Maps, …) show side by side, each with a caption, the same
+frame of each (matched by capture and file name, else by position).
 """
 
 from __future__ import annotations
@@ -61,11 +63,15 @@ def items(h: dict | None) -> list[tuple]:
         return []
     t = h.get("type")
     out = []
-    if t == "frames":
+    if t in ("frames", "views"):
         for c in h.get("captures", []):
             d = _root(h, c) / c["dir"]
             out += [(f"{c['id']}/{n}", "file", d / n, frame_attributes(h, c, k))
                     for k, n in enumerate(c.get("names", []))]
+    elif t == "depth_maps":
+        d = _root(h, h) / h.get("dir", "depth")
+        rel = h.get("kind") == "relative"
+        out = [(k, "depth", (d / f"{k}.npy", rel)) for k in h.get("keys", [])]
     elif t == "array":
         out = [(g["id"], "file", _root(h, g) / g["plot"]) for g in h.get("groups", []) if g.get("plot")]
         if not out and h.get("groups"):
@@ -98,10 +104,12 @@ def sources(node) -> list[tuple[str, dict]]:
             src = engine.source_socket(link)
             if src is None or src.node.mute or not engine.is_ours(src.node):
                 continue
-            h = res.get(src.node.name)
-            h = h.outputs.get(src.identifier) if h else None
+            r = res.get(src.node.name)
+            h = r.outputs.get(src.identifier) if r else None
             if h is None:
                 continue
+            if not h.get("ready") and hasattr(src.node, "live_output"):  # a running bake's latest snapshot
+                h = src.node.live_output(src.identifier, r) or h
             name = src.node.label or src.node.name
             if len(src.node.outputs) > 1:
                 name = f"{name} · {src.name}"
@@ -109,13 +117,48 @@ def sources(node) -> list[tuple[str, dict]]:
     return out
 
 
+IMAGE_KINDS = ("file", "depth", "video")
+
+
+def frame_key(label: str) -> str:
+    """"cap/000018.jpg" and "cap/000018" (a depth map) name the same frame."""
+    head, _sep, tail = label.rpartition("/")
+    return f"{head}/{tail.rsplit('.', 1)[0]}" if head else label
+
+
+def side_by_side(entries: list[tuple[str, dict]]) -> list[tuple] | None:
+    """Several inputs with images: one item per frame of the first, showing that frame of every input side by
+    side (kind 'side', payload = [(caption, kind, payload)]; a frame an input lacks is a blank panel)."""
+    imgs = []
+    for name, h in entries:
+        its = [it for it in items(h) if it[1] in IMAGE_KINDS]
+        if its:
+            imgs.append((name, its))
+    if len(imgs) < 2:
+        return None
+    lookup = [{frame_key(it[0]): it for it in its} for _name, its in imgs]
+    out = []
+    for k, first in enumerate(imgs[0][1]):
+        key, panels = frame_key(first[0]), []
+        for (name, its), by_key in zip(imgs, lookup):
+            it = by_key.get(key) or (its[k] if k < len(its) and len(its) == len(imgs[0][1]) else None)
+            panels.append((f"{name}: {it[0]}" if it else f"{name}: no {key}", it[1] if it else None,
+                           it[2] if it else None))
+        out.append((first[0], "side", panels, *first[3:]))
+    return out
+
+
 def all_items(entries: list[tuple[str, dict]]) -> list[tuple[str, str, object]]:
-    """Items of every connected handle. Several Arrays → one stacked plot of all of them."""
+    """Items of every connected handle. Several Arrays → one stacked plot of all of them; several image inputs
+    → their images side by side."""
     arrs = [(n, h) for n, h in entries if arrays.is_array(h)]
     if len(arrs) > 1 and len(arrs) == len(entries):
         if not all(h.get("ready") for _n, h in arrs):
             return []
         return [("stacked plot of " + ", ".join(n for n, _h in arrs), "plot", arrs)]
+    side = side_by_side(entries) if len(entries) > 1 else None
+    if side:
+        return side
     if len(entries) == 1:
         name, h = entries[0]
         return [(label, kind, [(name, h)] if kind == "plot" else payload, *rest)
@@ -138,6 +181,111 @@ def grab_frame(video: str, seconds: float) -> Path | None:
         subprocess.run([ffmpeg, "-v", "error", "-ss", f"{seconds:.4f}", "-i", video, "-frames:v", "1",
                         "-vf", "scale='min(1600,iw)':-2", "-q:v", "3", "-y", str(out)],
                        capture_output=True, timeout=60, creationflags=_NO_WINDOW)
+    return out if out.is_file() else None
+
+
+def depth_picture(npy: Path, relative: bool) -> Path | None:
+    """A depth map coloured near = warm, far = cool (core/depthviz.py), cached as PNG in Blender's temp folder."""
+    import numpy as np
+
+    from ..core import depthviz
+
+    try:
+        st = npy.stat()
+    except OSError:
+        return None
+    key = hashlib.sha1(f"{npy}|{st.st_mtime_ns}|{relative}".encode()).hexdigest()[:16]
+    out = Path(bpy.app.tempdir or ".") / "splatting_viewer" / f"depth_{key}.png"
+    if not out.is_file():
+        depthviz.write_png(out, depthviz.colourise(np.load(npy), relative))
+    return out
+
+
+def item_path(kind: str, payload) -> Path | None:
+    """The image file of one item (a depth map coloured, a video frame grabbed)."""
+    if kind == "file":
+        return Path(payload)
+    if kind == "depth":
+        return depth_picture(*payload)
+    if kind == "video":
+        return grab_frame(*payload)
+    return None
+
+
+SIDE_HEIGHT = 960  # panels are scaled to the tallest input's height, at most this
+CAPTION = 40  # px band above the panels
+GAP = 8
+
+
+def compose(panels: list[tuple[str, Path | None]]) -> Path | None:
+    """The panels side by side at one height, each with its caption above it, as a PNG in Blender's temp folder
+    (cached by file and time). Blender's own imbuf loads, resizes and writes; blf writes the captions."""
+    import blf
+    import imbuf
+    import numpy as np
+
+    stamp = []
+    for _c, p in panels:
+        try:
+            stamp.append(f"{p}|{Path(p).stat().st_mtime_ns}" if p else "-")
+        except OSError:
+            stamp.append(f"{p}|gone")
+    key = hashlib.sha1("|".join([*stamp, *(c for c, _p in panels)]).encode()).hexdigest()[:16]
+    out = Path(bpy.app.tempdir or ".") / "splatting_viewer" / f"side_{key}.png"
+    if out.is_file():
+        return out
+    bufs = []
+    for _c, p in panels:
+        try:
+            ib = imbuf.load(str(p)) if p and Path(p).is_file() else None
+        except (OSError, ValueError):
+            ib = None
+        bufs.append(ib)
+    if not any(bufs):
+        return None
+    h = min(SIDE_HEIGHT, max(b.size[1] for b in bufs if b))
+    arrs = []
+    for ib in bufs:
+        if ib is None:
+            arrs.append(np.full((h, h * 9 // 16, 4), (40, 40, 40, 255), np.uint8))
+            continue
+        if ib.buffer_type != "BYTE":
+            ib.convert_buffer_type("BYTE")
+        # Enlarged (a 256 px depth map): keep the cells sharp; shrunk: smooth.
+        ib.resize((max(1, round(ib.size[0] * h / ib.size[1])), h), method="FAST" if h > ib.size[1] else "BILINEAR")
+        with ib.with_buffer() as mv:
+            a = np.array(mv, dtype=np.uint8)
+        ib.free()
+        if a.ndim == 2:
+            a = a[:, :, None]
+        if a.shape[2] < 3:
+            a = np.repeat(a[:, :, :1], 3, axis=2)
+        if a.shape[2] == 3:
+            a = np.concatenate([a, np.full(a.shape[:2] + (1,), 255, np.uint8)], axis=2)
+        arrs.append(a)
+    width = sum(a.shape[1] for a in arrs) + GAP * (len(arrs) - 1)
+    canvas = np.full((h + CAPTION, width, 4), (24, 24, 24, 255), np.uint8)  # rows run bottom to top
+    x, starts = 0, []
+    for a in arrs:
+        canvas[:h, x:x + a.shape[1]] = a
+        starts.append(x)
+        x += a.shape[1] + GAP
+    ib = imbuf.new((width, h + CAPTION))
+    with ib.with_buffer(write=True) as mv:
+        np.asarray(mv)[...] = canvas
+    font = 0
+    blf.size(font, 22)
+    with blf.bind_imbuf(font, ib):
+        blf.color(font, 1.0, 1.0, 1.0, 1.0)
+        for (caption, _p), x0, a in zip(panels, starts, arrs):
+            blf.enable(font, blf.CLIPPING)
+            blf.clipping(font, x0, h, x0 + a.shape[1] - 6, h + CAPTION)
+            blf.position(font, x0 + 8, h + 12, 0)
+            blf.draw_buffer(font, caption)
+            blf.disable(font, blf.CLIPPING)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    imbuf.write(ib, filepath=str(out))
+    ib.free()
     return out if out.is_file() else None
 
 
@@ -291,7 +439,7 @@ def refresh(node) -> str:
     look = None
     if node.look_through:
         look = (its[max(0, min(node.index, len(its) - 1))][0] if its else None, node.index)
-    shown = scene3d.show(node.name, entries, node.colour_by_array, look, node.show_frustums)
+    shown = scene3d.show(node.name, entries, node.colour_by_array, look, node.show_frustums, node.splats_as_dots)
     if not its:
         if look is not None and (cams := _cameras(entries)):
             return str(scene3d.load_npz(cams)["names"][scene3d.camera_index(cams, None, node.index)])
@@ -307,7 +455,10 @@ def refresh(node) -> str:
             return show_plot(payload) or label
         except (arrays.ArrayError, OSError) as e:
             return str(e)
-    path = payload if kind == "file" else grab_frame(*payload)
+    if kind == "side":
+        path = compose([(caption, item_path(k, p) if k else None) for caption, k, p in payload])
+    else:
+        path = item_path(kind, payload)
     if path is None or not Path(path).is_file():
         return f"missing: {label}"
     show_image(Path(path))
@@ -319,7 +470,8 @@ def _on_index(self, context):
 
 
 def _cameras(entries: list[tuple[str, dict]]) -> dict | None:
-    return next((h for _n, h in entries if h.get("type") == "cameras" and h.get("ready")), None)
+    return next((h for _n, h in entries if h.get("type") in scene3d.CAMERA_TYPES and h.get("ready")
+                 and h.get("n") != 0), None)
 
 
 def _on_look_through(self, context):
@@ -353,6 +505,10 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
         name="Colour by Array", default=False, update=_on_index,
         description="Colour the points by the first Array linked here that was measured on them (blue = low, "
                     "yellow = high, over its 1st–99th percentile) instead of their own colours")
+    splats_as_dots: bpy.props.BoolProperty(
+        name="Show as Dots", default=False, update=_on_index,
+        description="Draw the linked Splats as plain Blender points (one dot per Gaussian that isn't nearly "
+                    "transparent, in its base colour) instead of Gaussian splats: much lighter on a big scene")
     show_frustums: bpy.props.BoolProperty(
         name="Show Frustums", default=True, update=_on_index,
         description="Draw a frustum per frame of the linked Cameras (off: none, e.g. on a big scene; Look Through "
@@ -407,12 +563,20 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             if not h.get("ready"):
                 box.label(text="    not baked yet", icon="TIME")
                 waiting = True
-            elif h.get("type") in ("cameras", "points", "markers"):
-                what = {"cameras": "frames", "points": "points", "markers": "markers"}[h["type"]]
-                box.label(text=f"    {h.get('n', '?'):,} {what} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
+            elif h.get("type") == "depth_maps":
+                what = "relative (larger = closer)" if h.get("kind") == "relative" else "depth in model units"
+                box.label(text=f"    {h.get('n', 0):,} maps, {what} → Image Editor (near warm, far cool)",
+                          icon="IMAGE_ZDEPTH")
+            elif h.get("type") in ("cameras", "views", "points", "markers", "splats"):
+                what = {"cameras": "frames", "views": "frames", "points": "points", "markers": "markers",
+                        "splats": "Gaussians"}[h["type"]]
+                live = " (training, latest snapshot)" if h.get("live") else ""
+                box.label(text=f"    {h.get('n', 0):,} {what}{live} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
                 if h["type"] == "points":
                     if scene3d.point_arrays(h, entries):
                         box.prop(self, "colour_by_array")
+                elif h["type"] == "splats":
+                    box.prop(self, "splats_as_dots")
             elif arrays.is_array(h):
                 try:
                     rows = arrays.summary_rows(h)
@@ -490,7 +654,12 @@ def refresh_viewers():
                 if not any(s.is_linked for s in n.inputs):
                     scene3d.remove_all(n.name)  # every link removed: nothing to show
                 elif all(h.get("ready") for _n, h in entries):
-                    refresh(n)
+                    try:
+                        refresh(n)
+                    except Exception:  # noqa: BLE001 - one broken Viewer must not stop the others
+                        import traceback
+
+                        traceback.print_exc()
 
 
 @bpy.app.handlers.persistent

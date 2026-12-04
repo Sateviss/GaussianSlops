@@ -142,7 +142,7 @@ def parse_ids(text: str) -> list[int]:
 
 def select_frames(names, selection=None, captures=(), every: int = 1, offset: int = 0,
                   invert: bool = False) -> np.ndarray:
-    """Select Cameras' rule over name-sorted frames `<capture>/<frame>`: the Selection (or all), only the listed
+    """Filter Cameras' rule over name-sorted frames `<capture>/<frame>`: the Selection (or all), only the listed
     captures (none listed: all), every N-th frame of each capture starting at `offset`; `invert` flips the result
     (e.g. every 8th inverted = the training frames when every 8th is held out). Raises ValueError for an unknown
     capture."""

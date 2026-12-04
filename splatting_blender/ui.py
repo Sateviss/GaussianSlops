@@ -133,7 +133,7 @@ def draw_statusbar(self, context):
 
 MENU = [
     ("Input & Frames", "SplattingInputMenu", ["SplattingMediaNode", "SplattingFrameScoresNode",
-                                               "SplattingPickFramesNode", "SplattingCombineFramesNode",
+                                               "SplattingPickFramesNode", "SplattingFilterFramesNode",
                                                "SplattingTransformFramesNode", "SplattingResizeFramesNode"]),
     ("Sparse Reconstruction", "SplattingSparseMenu", ["SplattingDetectExifNode", "SplattingAttachIntrinsicsNode", "SplattingFeaturesNode",
                                                       "SplattingMatchNode", "SplattingGlobalMapperNode",
@@ -142,8 +142,11 @@ MENU = [
                                                 "SplattingTriangulateNode", "SplattingBundleAdjustNode",
                                                 "SplattingDetectMarkersNode", "SplattingAlignNode", "SplattingScaleNode"]),
     ("Points", "SplattingPointsMenu", ["SplattingPointAttributesNode", "SplattingDistanceToCamerasNode",
-                                       "SplattingFilterPointsNode",
-                                       "SplattingSetPointColourNode"]),
+                                       "SplattingFilterPointsNode", "SplattingSetPointColourNode"]),
+    ("Dense", "SplattingDenseMenu", ["SplattingUndistortNode", "SplattingPatchMatchNode", "SplattingRenderPointsNode",
+                                     "SplattingMonocularDepthNode", "SplattingFillDepthNode", "SplattingPromptDepthNode",
+                                     "SplattingFuseDepthNode"]),
+    ("Splats", "SplattingSplatsMenu", ["SplattingTrainSplatsNode", "SplattingEnvironmentFromSplatsNode"]),
     ("Input Values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),
     ("Math", "SplattingMathMenu", ["SplattingMathNode", "SplattingClampNode", "SplattingMapRangeNode",
                                    "SplattingCompareNode", "SplattingBooleanMathNode", "SplattingSwitchNode",
@@ -151,7 +154,8 @@ MENU = [
                                    "SplattingArrayStatisticNode", "SplattingFloatCurveNode"]),
     ("Vector", "SplattingVectorMenu", ["SplattingCombineXYZNode", "SplattingSeparateXYZNode",
                                        "SplattingVectorMathNode"]),
-    ("Utility", "SplattingUtilityMenu", ["SplattingViewerNode"]),
+    ("Utility", "SplattingUtilityMenu", ["SplattingIndexNode", "SplattingCaptureSelectionNode", "SplattingRandomValueNode",
+                                         "SplattingJoinNode", "SplattingViewerNode"]),
     # Blender's own layout nodes: the evaluation follows reroutes and ignores frames.
     ("Layout", "SplattingLayoutMenu", ["NodeFrame", "NodeReroute"]),
 ]

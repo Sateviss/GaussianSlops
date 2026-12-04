@@ -198,3 +198,15 @@ def test_worker_pick_frames_writes_planned_frames(tmp_path):
     assert c["names"] == ["000000.jpg", "000010.jpg", "000020.jpg"] and (c["width"], c["height"]) == (64, 48)
     assert (BakeStore(tmp_path).final_dir("pick_frames", "hw") / c["dir"] / "000010.jpg").is_file()
     assert not BakeStore(tmp_path).partial_dir("pick_frames", "hw").exists()
+
+
+def test_random_values():
+    a = arrays.random_values(10000, "BOOL", 3, 0, 1, 0.1)
+    assert a.dtype == np.bool_ and 0.08 < a.mean() < 0.12
+    assert (a == arrays.random_values(10000, "BOOL", 3, 0, 1, 0.1)).all()  # same seed, same draw
+    assert (a != arrays.random_values(10000, "BOOL", 4, 0, 1, 0.1)).any()
+    f = arrays.random_values(1000, "FLOAT", 0, -2.0, 5.0, 0.5)
+    assert f.min() >= -2.0 and f.max() < 5.0
+    i = arrays.random_values(1000, "INT", 0, 1, 3, 0.5)
+    assert set(np.unique(i)) == {1, 2, 3}
+

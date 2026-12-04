@@ -19,7 +19,8 @@ DEFAULT_VOCAB_TREE = (
     "vocab_tree_faiss_flickr100K_words256K.bin;96ca8ec8ea60b1f73465aaf2c401fd3b3ca75cdba2d3c50d6a2f6f760f275ddc"
 )
 
-_DEFAULTS = dict(worker_python="", colmap="", ffmpeg="", ffprobe="", data_root="", vocab_tree=DEFAULT_VOCAB_TREE,
+_DEFAULTS = dict(worker_python="", colmap="", ffmpeg="", ffprobe="", data_root="", model_cache="",
+                 vocab_tree=DEFAULT_VOCAB_TREE,
                  max_cpu_jobs=2, gpu_index=0, threads=0, decoder_threads=0)
 
 # Check setup runs the worker in a thread; the result lands here and is drawn by the preferences.
@@ -38,8 +39,20 @@ def tool(name: str) -> str | None:
     return find_tool(name, bpy.path.abspath(configured) if configured else "")
 
 
+def model_cache() -> str | None:
+    """Folder for downloaded AI model weights: the preference, else <repo>/tmp/models in a dev checkout, else
+    None (Hugging Face's own cache in the user folder)."""
+    from .core.tools import repo_root
+
+    p = getattr(prefs(), "model_cache", "")
+    if p:
+        return bpy.path.abspath(p)
+    root = repo_root()
+    return str(root / "tmp" / "models") if root and (root / "tmp").is_dir() else None
+
+
 def tool_paths() -> dict:
-    return {n: tool(n) for n in ("colmap", "ffmpeg", "ffprobe")}
+    return {**{n: tool(n) for n in ("colmap", "ffmpeg", "ffprobe")}, "models": model_cache()}
 
 
 def perf_defaults() -> dict:
@@ -54,7 +67,7 @@ def _run_check():
             raise RuntimeError("worker Python not found: set it in the preferences")
         args = [py, "-m", "splatting_worker", "--check"]
         for name, path in tool_paths().items():
-            if path:
+            if path and name != "models":
                 args += [f"--{name}", path]
         out = subprocess.run(args, capture_output=True, text=True, timeout=300,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -119,6 +132,10 @@ class SplattingPreferences(bpy.types.AddonPreferences):
     data_root: bpy.props.StringProperty(
         name="Data Root", subtype="DIR_PATH",
         description="Scene folder for .blend files that are not saved yet (saved files bake next to the .blend)")
+    model_cache: bpy.props.StringProperty(
+        name="Model Cache", subtype="DIR_PATH",
+        description="Where AI model weights (Depth Anything) are downloaded to, once. Empty: <repo>/tmp/models in a "
+                    "development checkout, else Hugging Face's cache in the user folder")
     vocab_tree: bpy.props.StringProperty(name="Vocab Tree", default=DEFAULT_VOCAB_TREE,
                                          description="COLMAP vocabulary tree: a file or COLMAP's url;name;sha256 URI")
     max_cpu_jobs: bpy.props.IntProperty(name="CPU Jobs at Once", default=2, min=1, max=16,
@@ -139,6 +156,12 @@ class SplattingPreferences(bpy.types.AddonPreferences):
         col.separator()
         col.prop(self, "data_root")
         col.prop(self, "vocab_tree")
+        row = col.row()
+        row.prop(self, "model_cache")
+        if not self.model_cache:
+            sub = row.row()
+            sub.alignment = "RIGHT"
+            sub.label(text=f"auto: {model_cache() or 'Hugging Face default'}")
 
         col.separator()
         col.label(text="Performance defaults (per machine, never change results)", icon="PREFERENCES")

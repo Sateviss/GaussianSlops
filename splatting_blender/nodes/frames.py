@@ -1,4 +1,4 @@
-"""Frame Scores → Pick Frames, and Combine Frames (BLENDER_PLAN.md §7, Input & frames)."""
+"""Frame Scores → Pick Frames, Transform and Resize Frames (BLENDER_PLAN.md §7, Input & frames)."""
 
 from __future__ import annotations
 
@@ -102,10 +102,11 @@ class SplattingPickFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
     node_type = "pick_frames"
     node_version = 4
     inputs_def = (("frames", "Video Frames", "video_frames", False), ("selection", "Selection", "array", False))
+    array_inputs = {"selection": "frames"}
     input_tips = {
         "frames": "The decoded frames to pick from (Frame Scores' Video Frames)",
         "selection": "Which Video Frames may be picked (true/false per frame), e.g. Compare: Sharpness ≥ "
-                     "blur ratio × its Rolling Median. Not connected = every frame",
+                     "blur ratio × its Rolling Median. A Boolean allows all (true) or none (false). Unlinked: all",
     }
     params_def = (
         ("fps", "Frames per Second", "float",
@@ -178,42 +179,6 @@ class SplattingPickFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
         self.draw_format(layout)
 
 
-class SplattingCombineFramesNode(SplattingNode, bpy.types.Node):
-    """Join any number of Frames (picked video frames, photos) into one, so one link feeds Features, pairs,
-    Undistort and training. Each capture stays its own capture (its own COLMAP camera)"""
-
-    bl_idname = "SplattingCombineFramesNode"
-    bl_label = "Combine Frames"
-    bl_icon = "SELECT_EXTEND"
-
-    node_type = "combine_frames"
-    kind = "LAZY"
-    inputs_def = (("frames", "Frames", "frames", True),)
-    outputs_def = (("frames", "Frames", "frames"),)
-    input_tips = {"frames": "Any number of Frames: Pick Frames outputs, Media photos, other Combine Frames"}
-    output_tips = {"frames": "All captures of the inputs, in link order"}
-    required_inputs = ("frames",)
-
-    def compute(self, inputs, values):
-        caps, info, spaces = [], {}, []
-        for h in inputs["frames"]:
-            spaces.append(h.get("space") or {"kind": "raw"})
-            root = Path(h.get("bake_dir") or "")
-            for c in h.get("captures", []):
-                # Each input has its own bake folder: make the image folder absolute.
-                caps.append(dict(c, dir=str(root / c["dir"])))
-                info[c["id"]] = f"{len(c.get('names', []))} frames"
-        if any(s != spaces[0] for s in spaces[1:]):
-            raise NodeError("the inputs are in different spaces (raw / undistorted): combine before Undistort")
-        ids = [c["id"] for c in caps]
-        dup = sorted({i for i in ids if ids.count(i) > 1})
-        if dup:
-            raise NodeError(f"{dup[0]} comes in twice")
-        if not caps:
-            raise NodeError("the connected Frames are empty")
-        return {"frames": dict(type="frames", space=spaces[0], captures=caps)}, info
-
-
 ROTATIONS = [("NONE", "None", "Keep the orientation"), ("CW90", "90° Clockwise", "Turn a quarter clockwise"),
              ("180", "180°", "Turn upside down"), ("CCW90", "90° Counter-clockwise", "Turn a quarter counter-clockwise")]
 
@@ -229,7 +194,7 @@ class SplattingTransformFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
     node_type = "transform_frames"
     node_version = 3  # 2: pixels as stored (EXIF orientation ignored); 3: photos keep their EXIF, updated
     inputs_def = (("frames", "Frames", "frames", False),)
-    input_tips = {"frames": "The frames to transform: Pick Frames, Media photos or Combine Frames"}
+    input_tips = {"frames": "The frames to transform: Pick Frames, Media photos or a Join of Frames"}
     _crop = dict(default=0.0, min=0.0, max=0.45, subtype="FACTOR", precision=3)
     params_def = (
         ("crop_left", "Crop Left", "float", dict(_crop, description="Share of the width cut off on the left")),
@@ -303,8 +268,9 @@ class SplattingResizeFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
 
     node_type = "resize_frames"
     node_version = 1
-    inputs_def = (("frames", "Frames", "frames", False),)
-    input_tips = {"frames": "The frames to resize: Pick Frames, Media photos, Transform Frames or Combine Frames"}
+    inputs_def = (("frames", "Frames", "frames", False), ("views", "Views", "views", False))
+    input_tips = {"frames": "Optional: frames to resize (Pick Frames, Media photos, Transform Frames, a Join of Frames)",
+                  "views": "Optional: Views to resize (Undistort's): their cameras are resized with the frames"}
     params_def = (
         ("long_side", "Long Side", "int",
          dict(default=1920, min=64, max=16384, subtype="PIXEL",
@@ -316,11 +282,12 @@ class SplattingResizeFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
         ("jpeg_quality", "JPEG Quality", "int",
          dict(default=95, min=50, max=100, description="JPEG quality of the written frames")),
     )
-    outputs_def = (("frames", "Frames", "frames"),)
+    outputs_def = (("frames", "Frames", "frames"), ("views", "Views", "views"))
     output_tips = {"frames": "The resized frames, one folder per capture, same captures and frame names (extension "
                              "of the Format). A start focal (EXIF, intrinsics) follows the new geometry. Available "
-                             "once baked"}
-    required_inputs = ("frames",)
+                             "once baked",
+                   "views": "The resized Views: frames as above, each camera's focal length and principal point "
+                            "scaled (and moved by the crop) to match"}
 
     mode: bpy.props.EnumProperty(
         name="Mode", default="LONG_SIDE", update=_resize_mode_changed, description="How the target size is given",
@@ -359,17 +326,18 @@ class SplattingResizeFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
                 sock.enabled = want
 
     def convert_inputs(self, inputs):
-        h = inputs["frames"]
-        if (h.get("space") or {}).get("kind", "raw") != "raw":
-            raise NodeError("resize raw frames, before Undistort")
-        if h.get("ready") and not h.get("captures"):
-            raise NodeError("the connected Frames are empty")
-        return inputs
+        if not inputs.get("frames") and not inputs.get("views"):
+            raise NodeError("connect Frames or Views")
+        for key in ("frames", "views"):
+            h = inputs.get(key)
+            if h and h.get("ready") and not h.get("captures"):
+                raise NodeError(f"the connected {key.title()} are empty")
+        return {k: v for k, v in inputs.items() if v}  # an unlinked input stays out of the hash
 
     def preview(self, inputs, values):
         s = self.hashed_settings(values)
         info = {}
-        for c in inputs["frames"]["captures"]:
+        for c in [c for k in ("frames", "views") for c in (inputs.get(k) or {}).get("captures", [])]:
             n = len(c.get("names", []))
             if c.get("width") and c.get("height"):
                 _k, _sw, (_x, _y, w, h) = resize_geometry(c["width"], c["height"], s)
@@ -388,5 +356,66 @@ class SplattingResizeFramesNode(WritesFrames, SplattingNode, bpy.types.Node):
         layout.prop(self, "no_enlarge")
 
 
-CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingCombineFramesNode,
+class SplattingFilterFramesNode(SplattingNode, bpy.types.Node):
+    """Keep the frames the Selection marks, like Filter Cameras and Filter Points: e.g. Index → Math Modulo 2 →
+    Compare = 0 for every 2nd frame, Capture Selection for some captures. Instant: the same files,
+    only the list of frames changes"""
+
+    bl_idname = "SplattingFilterFramesNode"
+    bl_label = "Filter Frames"
+    bl_icon = "FILTER"
+
+    kind = "LIGHT"
+    node_type = "filter_frames"
+    node_version = 1
+    inputs_def = (("frames", "Frames", "frames", False), ("selection", "Selection", "array", False))
+    array_inputs = {"selection": "frames"}
+    input_tips = {"frames": "The Frames to take from (photos, Pick Frames, Transform / Resize Frames, Join)",
+                  "selection": "Frames to keep (true/false per frame, measured on these Frames), e.g. Index → Math "
+                               "Modulo 2 → Compare = 0, Capture Selection. A Boolean keeps all (true) "
+                               "or none (false). Unlinked: all"}
+    outputs_def = (("frames", "Frames", "frames"),)
+    output_tips = {"frames": "The kept frames; a capture with none kept is left out. Arrays measured on the input "
+                             "Frames don't fit these: measure again, or filter first"}
+    required_inputs = ("frames",)
+
+    def compute(self, inputs, values):
+        frames, sel = inputs["frames"], inputs.get("selection")
+        caps = frames.get("captures", [])
+        if any("names" not in c for c in caps):
+            raise NodeError("these Frames list no files yet: filter Video Frames with Pick Frames' Selection")
+        root = Path(frames.get("bake_dir") or "")
+        by_id = None
+        if sel:
+            if sel.get("domain") not in (frames.get("hash"), *frames.get("aliases", [])):
+                raise NodeError("Selection must be an Array on these Frames (e.g. Index of them → Compare)")
+            try:
+                by_id = arrays.by_id(sel)
+            except arrays.ArrayError as e:
+                raise NodeError(str(e)) from e
+        out, info, kept, total = [], {}, 0, 0
+        for c in caps:
+            n = len(c["names"])
+            m = np.ones(n, bool) if by_id is None else by_id.get(c["id"])
+            if m is None or len(m) != n:
+                raise NodeError(f"Selection doesn't fit {c['id']}: measure it on these Frames")
+            if m.dtype != np.bool_:
+                raise NodeError("Selection must be yes/no: turn the measure into one with Compare")
+            total += n
+            info[c["id"]] = f"{int(m.sum())} of {n}"
+            if not m.any():
+                continue
+            kept += int(m.sum())
+            # Per-frame lists (names, video indices and times) shrink; the folder is made absolute, as the
+            # output has no bake folder of its own.
+            c2 = {k: ([x for x, keep in zip(v, m) if keep] if isinstance(v, list) and len(v) == n else v)
+                  for k, v in c.items()}
+            c2["dir"] = str(root / c["dir"])
+            out.append(c2)
+        h = {k: v for k, v in frames.items() if k not in ("hash", "ready", "domain", "aliases", "bake_dir", "captures")}
+        h.update(captures=out, n=kept)
+        return {"frames": h}, {"kept": f"{kept:,} of {total:,} frames", **info}
+
+
+CLASSES = [SplattingFrameScoresNode, SplattingPickFramesNode, SplattingFilterFramesNode,
            SplattingTransformFramesNode, SplattingResizeFramesNode]

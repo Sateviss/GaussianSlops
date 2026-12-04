@@ -214,23 +214,23 @@ def resize_image(img: np.ndarray, s: dict) -> tuple[np.ndarray, float]:
     return np.ascontiguousarray(img[y0:y0 + oh, x0:x0 + ow]), k
 
 
-def rewrite_frames(job: Job, fn, message: str) -> dict:
-    """Write every frame of every capture through `fn(img) -> (img, scale)` with the same names (extension of the
-    Format). A start focal the frames carry (EXIF, attached intrinsics) follows the new geometry; photos keep their
-    EXIF, updated. Frames already written by an interrupted bake are kept (written under a temporary name, then
-    renamed)."""
+def rewrite_frames(job: Job, fn, message: str, h: dict | None = None, folder: str = "images") -> dict:
+    """Write every frame of every capture of `h` (default: the Frames input) through `fn(img) -> (img, scale)` into
+    `<folder>/<capture>/` with the same names (extension of the Format). A start focal the frames carry (EXIF,
+    attached intrinsics) follows the new geometry; photos keep their EXIF, updated. Frames already written by an
+    interrupted bake are kept (written under a temporary name, then renamed). Returns the Frames output."""
     from concurrent.futures import ThreadPoolExecutor
     import os
 
     s, ext = job.settings, frame_ext(job.settings)
-    h = job.input("frames")
+    h = job.input("frames") if h is None else h
     root = Path(h.get("bake_dir") or "")
     caps = h.get("captures", [])
     job.progress.set(total=sum(len(c.get("names", [])) for c in caps) or 1, message=message)
     out, info = [], {}
     for c in caps:
-        src = root / c["dir"]  # absolute dirs (photos, Combine Frames) stay absolute
-        rel_dir = f"images/{c['id']}"
+        src = root / c["dir"]  # absolute dirs (photos, Join of Frames) stay absolute
+        rel_dir = f"{folder}/{c['id']}"
         d = job.out_dir / rel_dir
         d.mkdir(parents=True, exist_ok=True)
         names = [Path(n).with_suffix(ext).name for n in c.get("names", [])]
@@ -275,7 +275,8 @@ def rewrite_frames(job: Job, fn, message: str) -> dict:
         mixed = f" (and {len(sizes_all) - 1} other sizes)" if len(sizes_all) > 1 else ""
         info[c["id"]] = f"{len(names)} frames · {size[0]}×{size[1]}{mixed}"
         print(f"{c['id']}: {len(names)} frames → {size[0]}×{size[1]}{mixed}", flush=True)
-    return dict(outputs={"frames": {"type": "frames", "space": {"kind": "raw"}, "captures": out}}, info=info)
+    return dict(outputs={"frames": {"type": "frames", "space": h.get("space") or {"kind": "raw"}, "captures": out}},
+                info=info)
 
 
 @node("transform_frames")
@@ -285,7 +286,61 @@ def transform_frames(job: Job) -> dict:
     return rewrite_frames(job, lambda img: (transform_image(img, job.settings), k), "transforming frames")
 
 
+def resize_views(job: Job, vh: dict) -> dict:
+    """Views: the frames resized like any frames into `views/`, and the model in `views/sparse` with every camera
+    resized the same way (focal and principal point scaled, the principal point moved by the crop) and every 2D
+    observation with it, so the cameras still match their pixels. Pinhole cameras only (Undistort's)."""
+    import pycolmap
+
+    from .sfm import export_model
+
+    done = rewrite_frames(job, lambda img: resize_image(img, job.settings), "resizing views", vh, "views")
+    caps = done["outputs"]["frames"]["captures"]
+    rename = {f"{c0['id']}/{a}": f"{c0['id']}/{b}"
+              for c0, c1 in zip(vh.get("captures", []), caps) for a, b in zip(c0.get("names", []), c1["names"])}
+    job.progress.set(message="resizing the cameras")
+    rec = pycolmap.Reconstruction(str(Path(vh["bake_dir"]) / vh["model"]))
+    moves = {}
+    for cid, cam in rec.cameras.items():
+        if cam.model.name not in ("PINHOLE", "SIMPLE_PINHOLE"):
+            raise JobError(f"camera {cid} is {cam.model.name}: Views must be undistorted (pinhole)")
+        k, (sw, sh), (x0, y0, ow, oh) = resize_geometry(cam.width, cam.height, job.settings)
+        sx, sy = sw / cam.width, sh / cam.height
+        p = np.asarray(cam.params, np.float64)
+        if cam.model.name == "PINHOLE":
+            p = np.array([p[0] * sx, p[1] * sy, p[2] * sx - x0, p[3] * sy - y0])
+        else:  # one focal: the two scales differ only by rounding
+            p = np.array([p[0] * (sx + sy) / 2, p[1] * sx - x0, p[2] * sy - y0])
+        cam.width, cam.height, cam.params = ow, oh, p
+        moves[cid] = (np.array([sx, sy]), np.array([x0, y0], np.float64))
+    for iid in rec.reg_image_ids():
+        im = rec.image(iid)
+        im.name = rename.get(im.name, im.name)
+        scale, off = moves[im.camera_id]
+        for p2 in im.points2D:
+            p2.xy = np.asarray(p2.xy) * scale - off
+    sparse = job.out_dir / "views" / "sparse"
+    sparse.mkdir(parents=True, exist_ok=True)
+    rec.write(str(sparse))
+    export_model(rec, job.out_dir / "views")
+    (job.out_dir / "views" / "points.npz").unlink(missing_ok=True)
+    out = {k: v for k, v in vh.items() if k not in ("bake_dir", "hash", "ready", "captures", "file", "model", "keep")}
+    out.update(captures=caps, file="views/cameras.npz", model="views/sparse", n=rec.num_reg_images())
+    return dict(outputs={"views": out}, info=done["info"])
+
+
 @node("resize_frames")
 def resize_frames(job: Job) -> dict:
-    """Bring every frame to one size: long side, or a width × height filled (centre crop) or fitted."""
-    return rewrite_frames(job, lambda img: resize_image(img, job.settings), "resizing frames")
+    """Bring every frame to one size: long side, or a width × height filled (centre crop) or fitted. Views: their
+    cameras are resized with the frames."""
+    outputs, info = {}, {}
+    if job.input("frames", required=False):
+        r = rewrite_frames(job, lambda img: resize_image(img, job.settings), "resizing frames")
+        outputs.update(r["outputs"])
+        info.update(r["info"])
+    vh = job.input("views", required=False)
+    if vh:
+        r = resize_views(job, vh)
+        outputs.update(r["outputs"])
+        info.update({k if not outputs.get("frames") else f"views {k}": v for k, v in r["info"].items()})
+    return dict(outputs=outputs, info=info)

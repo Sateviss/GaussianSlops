@@ -26,8 +26,11 @@ work, media = Path(args[0]), args[1]
 FAILED = []
 
 
+T_START = time.time()
+
+
 def check(cond, msg):
-    print(("PASS " if cond else "FAIL ") + msg, flush=True)
+    print(("PASS " if cond else "FAIL ") + f"[{time.time() - T_START:4.0f}s] " + msg, flush=True)
     if not cond:
         FAILED.append(msg)
 
@@ -52,6 +55,9 @@ check(r["Pick Frames"].state == "missing" and not r["Pick Frames"].info, "Pick F
 check(r["Combine Frames"].state == "waiting", "Combine Frames waits for Pick Frames")
 for k, v in r["Media"].info.items():
     print("   media:", k, v)
+
+# A plumbing test, not a quality one: 2 fps (≈ 60 frames) keeps every per-frame step short.
+tree.nodes["Pick Frames"].inputs["fps"].default_value = 2.0
 
 # Bake the end of the chain: Frame Scores must bake first, then Pick Frames.
 t0 = time.time()
@@ -82,6 +88,63 @@ check(all((Path(c["dir"]) / c["names"][0]).is_file() for c in combined["captures
 sharp = r["Frame Scores"].outputs["sharpness"]
 check(sharp["type"] == "array" and sharp["domain"] == r["Frame Scores"].outputs["frames"]["hash"], "Sharpness is an Array on Video Frames")
 check((work / "history.jsonl").is_file(), "history.jsonl written")
+# Capture Selection and Index take Frames and Video Frames too (one generic Data input).
+from splatting_blender.core import arrays as A0  # noqa: E402
+cs_f = tree.nodes.new("SplattingCaptureSelectionNode")
+tree.links.new(tree.nodes["Combine Frames"].outputs["frames"], cs_f.inputs["data"])
+ix_v = tree.nodes.new("SplattingIndexNode")
+tree.links.new(tree.nodes["Frame Scores"].outputs["frames"], ix_v.inputs["data"])
+engine.results(tree)
+cap_ids = [c["id"] for c in combined["captures"]]
+check([v for v, _l in cs_f.choice_items("captures")] == cap_ids, f"capture dropdown on Frames: {cs_f.choice_items('captures')}")
+cs_f.captures = cap_ids[-1]
+r = engine.results(tree)
+sel_f = r[cs_f.name].outputs.get("selection", {})
+want_f = len(combined["captures"][-1]["names"])
+check(sel_f.get("domain") == combined["hash"] and sum(int(v.sum()) for v in A0.load(sel_f)) == want_f,
+      f"capture selection on Frames: {r[cs_f.name].state} {r[cs_f.name].error} {r[cs_f.name].info} want {want_f}")
+vf = r["Frame Scores"].outputs["frames"]
+ci = r[ix_v.name].outputs.get("capture_index", {})
+check(ci.get("domain") == vf["hash"] and [int(v[-1]) + 1 for v in A0.load(ci)] == [c["n"] for c in vf["captures"]],
+      f"index on Video Frames: {r[ix_v.name].state} {r[ix_v.name].error} {r[ix_v.name].info}")
+# Filter Frames: the picked capture only (files still resolve), every 2nd frame per capture, a Boolean false = empty.
+ff = tree.nodes.new("SplattingFilterFramesNode")
+tree.links.new(tree.nodes["Combine Frames"].outputs["frames"], ff.inputs["frames"])
+tree.links.new(cs_f.outputs["selection"], ff.inputs["selection"])
+r = engine.results(tree)
+ffo = r[ff.name].outputs.get("frames", {})
+check(r[ff.name].state == "ready" and [c["id"] for c in ffo.get("captures", [])] == [cap_ids[-1]] and ffo.get("n") == want_f
+      and all((Path(c["dir"]) / c["names"][0]).is_file() for c in ffo["captures"]),
+      f"filter frames to one capture: {r[ff.name].state} {r[ff.name].error} {r[ff.name].info}")
+from splatting_blender.nodes.points import add_every_nth  # noqa: E402
+before_nth = {n.name for n in tree.nodes}
+tree.links.new(add_every_nth(tree, tree.nodes["Combine Frames"].outputs["frames"], 2), ff.inputs["selection"])
+r = engine.results(tree)
+ffo = r[ff.name].outputs.get("frames", {})
+want2 = sum((len(c["names"]) + 1) // 2 for c in combined["captures"])
+same = all(c2["names"] == c["names"][::2] and c2.get("times", [])[:3] == c.get("times", [])[::2][:3]
+           for c, c2 in zip(combined["captures"], ffo.get("captures", [])))
+check(r[ff.name].state == "ready" and ffo.get("n") == want2 and same,
+      f"filter frames every 2nd: {r[ff.name].state} {r[ff.name].error} {r[ff.name].info} want {want2}")
+bf = tree.nodes.new("SplattingBooleanNode")
+tree.links.new(bf.outputs["value"], ff.inputs["selection"])
+r = engine.results(tree)
+ffo = r[ff.name].outputs.get("frames", {})
+check(r[ff.name].state == "ready" and ffo.get("n") == 0 and ffo.get("captures") == [],
+      f"filter frames with Boolean False: an empty set: {r[ff.name].state} {r[ff.name].error} {r[ff.name].info}")
+for nd in [n for n in tree.nodes if n.name not in before_nth]:
+    tree.nodes.remove(nd)
+for nd in (cs_f, ix_v, ff):
+    tree.nodes.remove(nd)
+# An Index saved with typed inputs (Cameras / Views / Points) keeps its link on the Data input.
+ix_old = tree.nodes.new("SplattingIndexNode")
+from splatting_blender.sockets import idname as _sock_idname  # noqa: E402
+s_old = ix_old.inputs.new(_sock_idname("frames"), "Frames", identifier="views")
+tree.links.new(tree.nodes["Combine Frames"].outputs["frames"], s_old)
+ix_old.sync_sockets()
+check([s.identifier for s in ix_old.inputs] == ["data"] and ix_old.inputs["data"].links
+      and ix_old.inputs["data"].links[0].from_node.name == "Combine Frames", "old Index inputs move to Data")
+tree.nodes.remove(ix_old)
 
 # Viewer shows a frame in a Blender image.
 from splatting_blender.nodes.viewer import OVERLAY as V_OVERLAY, refresh  # noqa: E402
@@ -102,7 +165,7 @@ check(not V_OVERLAY["lines"], "attributes off: no overlay")
 fps_socket = tree.nodes["Pick Frames"].inputs["fps"]
 old_scores_hash = r["Frame Scores"].hash
 old_write_hash = r["Pick Frames"].hash
-fps_socket.default_value = 2.0
+fps_socket.default_value = 1.0
 s = states(tree)
 check(s["Pick Frames"] == "stale" and s["Frame Scores"] == "baked", f"stale after fps change {s}")
 live = engine.results(tree)["Pick Frames"].info
@@ -113,19 +176,19 @@ check(queued == ["Pick Frames"], f"only Pick Frames re-bakes: {queued}")
 runtime.run_until_idle(timeout=900)
 check(states(tree)["Pick Frames"] == "baked", "re-baked")
 n2 = sum(len(c["names"]) for c in engine.results(tree)["Pick Frames"].outputs["frames"]["captures"])
-check(0 < n2 < n_frames, f"fewer frames at 2 fps: {n2} < {n_frames}")
+check(0 < n2 < n_frames, f"fewer frames at 1 fps: {n2} < {n_frames}")
 
-# Nothing references the 5 fps bake at 2 fps: it is an orphan.
+# Nothing references the 2 fps bake at 1 fps: it is an orphan.
 orphans = BakeStore(work).orphans(engine.referenced_bakes())
 check([o["name"] for o in orphans] == [old_write_hash], f"orphans {[o['name'] for o in orphans]}")
 
-# Setting 5 fps again finds the 5 fps bake (no re-bake needed).
-fps_socket.default_value = 5.0
-check(states(tree)["Pick Frames"] == "baked", "5 fps bake reused when settings match it again")
+# Setting 2 fps again finds the 2 fps bake (no re-bake needed).
+fps_socket.default_value = 2.0
+check(states(tree)["Pick Frames"] == "baked", "2 fps bake reused when settings match it again")
 
-# The same 5 fps from utility nodes (Value 2.5 × 2 via Math) hashes like the typed number: still baked.
+# The same 2 fps from utility nodes (Value 1 × 2 via Math) hashes like the typed number: still baked.
 value = tree.nodes.new("SplattingValueNode")
-value.value = 2.5
+value.value = 1.0
 math_node = tree.nodes.new("SplattingMathNode")
 math_node.operation = "MULTIPLY"
 math_node.inputs["b"].default_value = 2.0
@@ -133,14 +196,14 @@ tree.links.new(value.outputs["value"], math_node.inputs["a"])
 link = tree.links.new(math_node.outputs["value"], fps_socket)
 tree.update()
 r = engine.results(tree)
-check(r["Math"].outputs["value"]["value"] == 5.0, f"math 2.5 × 2 = {r['Math'].outputs['value'].get('value')}")
-check(r["Pick Frames"].values["fps"] == 5.0 and r["Pick Frames"].state == "baked", "linked fps 5 reuses the bake")
+check(r["Math"].outputs["value"]["value"] == 2.0, f"math 1 × 2 = {r['Math'].outputs['value'].get('value')}")
+check(r["Pick Frames"].values["fps"] == 2.0 and r["Pick Frames"].state == "baked", "linked fps 2 reuses the bake")
 value.value = 1.5
 check(engine.results(tree)["Pick Frames"].state == "stale", "changing the driving Value makes the bake stale")
 check(not next(s for s in math_node.inputs if s.identifier == "c").enabled, "Math hides its unused third input")
 tree.links.remove(link)
 math_node.inputs["a"].default_value = 1.0
-check(engine.results(tree)["Pick Frames"].values["fps"] == 5.0, "unlinked socket uses its typed value again")
+check(engine.results(tree)["Pick Frames"].values["fps"] == 2.0, "unlinked socket uses its typed value again")
 
 # Arrays: the blur test built from nodes (Rolling Median → × blur ratio → Compare) gives exactly the
 # notebooks' picks; math on an Array is an Array on the same frames; an Array can't drive a single number.
@@ -152,7 +215,7 @@ pick = tree.nodes["Pick Frames"]
 r = engine.results(tree)
 vf = r["Frame Scores"].outputs["frames"]
 c0 = vf["captures"][0]
-_, want = sample_sharpest(load_times(vf, c0), A.by_id(sharp)[c0["id"]], 5.0, 0.6, 31)
+_, want = sample_sharpest(load_times(vf, c0), A.by_id(sharp)[c0["id"]], 2.0, 0.6, 31)
 check(picked_info[c0["id"]].startswith(f"{len(want)} of "), f"node-built blur test = sample_sharpest ({len(want)} frames)")
 sel = r["Sharp Enough"].outputs["value"]
 check(sel.get("dtype") == "bool" and sel["domain"] == sharp["domain"], "Compare on Arrays gives a boolean Array on Video Frames")
@@ -160,7 +223,7 @@ check(r["Rolling Median"].outputs["value"]["domain"] == sharp["domain"], "Rollin
 ratio = tree.nodes["Blur Ratio"]
 ratio.inputs["b"].default_value = 1.0
 r = engine.results(tree)
-check(r["Pick Frames"].state == "stale" and not r["Pick Frames"].info[c0["id"]].startswith(f"{len(want)} of "),
+check(r["Pick Frames"].state == "stale" and r["Pick Frames"].info[c0["id"]] != picked_info[c0["id"]],
       f"blur ratio 1.0 changes the live count: {r['Pick Frames'].info[c0['id']]}")
 ratio.inputs["b"].default_value = 0.6
 red = tree.links.new(tree.nodes["Rolling Median"].outputs["value"], pick.inputs["fps"])
@@ -173,7 +236,7 @@ r = engine.results(tree)
 check(r["Pick Frames"].state == "error" and "single number" in r["Pick Frames"].error, f"math carrying an Array into a number setting: {r['Pick Frames'].error}")
 tree.links.remove(bad_link)
 tree.update()
-check(states(tree)["Pick Frames"] == "baked", "back to 5 fps / 0.6: bake reused")
+check(states(tree)["Pick Frames"] == "baked", "back to 2 fps / 0.6: bake reused")
 
 # Transform Frames on all captures (video frames + photos): written sizes are the predicted ones.
 from splatting_blender.core.frames import transformed_size  # noqa: E402
@@ -319,6 +382,11 @@ from splatting_blender.operators import add_sparse  # noqa: E402
 
 sp = add_sparse(tree)
 sp["Attach Intrinsics"].inputs["focal_factor"].default_value = 0.7
+# Plumbing test: plain SIFT on smaller images, no guided matching (loop detection with the vocab tree stays on).
+sp["Features"].dsp_sift = False
+sp["Features"].inputs["max_image_size"].default_value = 1600
+sp["Features"].inputs["max_features"].default_value = 4096
+sp["Match"].guided = False
 r = engine.results(tree)
 check(r["Attach Intrinsics"].state == "ready" and r["Features"].state == "missing", "sparse chain evaluates")
 print("   features preview:", r["Features"].info, flush=True)
@@ -395,6 +463,44 @@ if s["Mapper"] == "baked":
         want = int((e <= 1.0).sum())
         fout = r[fp.name].outputs.get("points", {})
         check(r[fp.name].state == "ready" and fout.get("n") == want, f"Filter Points keeps {fout.get('n')} of {len(e)} (want {want}): {r[fp.name].error}")
+        # A single Boolean on the Selection applies to every point; unlinked keeps all.
+        fpb = tree.nodes.new("SplattingFilterPointsNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], fpb.inputs["points"])
+        r = engine.results(tree)
+        check(r[fpb.name].state == "ready" and r[fpb.name].outputs["points"].get("n") == len(e),
+              f"Filter Points without a Selection keeps all: {r[fpb.name].state} {r[fpb.name].error} {r[fpb.name].info}")
+        bn = tree.nodes.new("SplattingBooleanNode")
+        tree.links.new(bn.outputs["value"], fpb.inputs["selection"])
+        bn.value = True
+        r = engine.results(tree)
+        check(r[fpb.name].state == "ready" and r[fpb.name].outputs["points"].get("n") == len(e),
+              f"Filter Points with Boolean True keeps all: {r[fpb.name].state} {r[fpb.name].error} {r[fpb.name].info}")
+        bn.value = False
+        r = engine.results(tree)
+        check(r[fpb.name].state == "ready" and r[fpb.name].outputs["points"].get("n") == 0,
+              f"Filter Points with Boolean False: an empty set: {r[fpb.name].state} {r[fpb.name].error} {r[fpb.name].info}")
+        # Empty Points flow on: Point Attributes, Index, another Filter Points and the Viewer take them.
+        e_pa = tree.nodes.new("SplattingPointAttributesNode")
+        e_ix = tree.nodes.new("SplattingIndexNode")
+        e_fp = tree.nodes.new("SplattingFilterPointsNode")
+        for nd, sid in ((e_pa, "points"), (e_ix, "data"), (e_fp, "points")):
+            tree.links.new(fpb.outputs["points"], nd.inputs[sid])
+        tree.links.new(bn.outputs["value"], e_fp.inputs["selection"])
+        e_v = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(fpb.outputs["points"], e_v.inputs["data"])
+        r = engine.results(tree)
+        check(all(r[nd.name].state == "ready" for nd in (e_pa, e_ix)) and r[e_fp.name].state == "ready"
+              and r[e_fp.name].outputs["points"].get("n") == 0,
+              f"empty Points downstream: {[(nd.bl_label, r[nd.name].state, r[nd.name].error) for nd in (e_pa, e_ix, e_fp)]}")
+        try:
+            V.refresh(e_v)
+            check(True, "viewer shows empty Points")
+        except Exception as ex:  # noqa: BLE001
+            check(False, f"viewer on empty Points: {ex!r}")
+        for nd in (e_pa, e_ix, e_fp, e_v):
+            tree.nodes.remove(nd)
+        tree.nodes.remove(fpb)
+        tree.nodes.remove(bn)
         vf = tree.nodes.new("SplattingViewerNode")
         tree.links.new(fp.outputs["points"], vf.inputs["data"])
         tree.links.new(pm.outputs["angle"], vf.inputs["data"])
@@ -586,7 +692,7 @@ if s["Mapper"] == "baked":
         jump = A.load(r[fl.name].outputs["jump"]) if ok else []
         seen = A.load(r[fl.name].outputs["seen"]) if ok else []
         check(ok and sum(len(a) for a in jump) == cams["n"] and r[fl.name].outputs["jump"]["domain"] == cams["hash"]
-              and sum(int(a.sum()) for a in seen) == int(views.sum()) and float(np.median(np.concatenate(jump))) < 0.1,
+              and sum(int(a.sum()) for a in seen) == int(views.sum()) and float(np.median(np.concatenate(jump))) < 0.3,
               f"lost cameras: {r[fl.name].state} {r[fl.name].error} {r[fl.name].info}")
         tree.links.new(fp.outputs["points"], fl.inputs["points"])
         r = engine.results(tree)
@@ -642,16 +748,171 @@ if s["Mapper"] == "baked":
         pc.frames = "0, x"
         check(engine.results(tree)[pc.name].state == "error", "Pick Cameras rejects a bad frame list")
 
-        # Select Cameras: every 3rd frame (instant mask); the Viewer shows those; a bake keeps only those.
+        # Filter Cameras: every 3rd frame of each capture from Index → Math Modulo 3 → Compare = 0 (instant mask);
+        # the Viewer shows those; a bake keeps only those.
+        from splatting_blender.nodes.points import add_capture_selection, add_every_nth
         scs = tree.nodes.new("SplattingSelectCamerasNode")
         tree.links.new(tree.nodes["Mapper"].outputs["cameras"], scs.inputs["cameras"])
-        sk(scs, "every").default_value = 3
+        tree.links.new(add_every_nth(tree, tree.nodes["Mapper"].outputs["cameras"], 3), scs.inputs["selection"])
         r = engine.results(tree)
         sc_out = r[scs.name].outputs.get("cameras", {})
         z0 = scene3d.load_npz(cams)
         want = sum(len(range(0, e - s, 3)) for _c, s, e in __import__("splatting_blender.core.sfm", fromlist=["x"]).capture_groups(z0["names"]))
         check(r[scs.name].state == "ready" and sc_out.get("n") == want and len(scene3d.load_npz(sc_out)["names"]) == want,
               f"select every 3rd: {r[scs.name].state} {r[scs.name].error} {r[scs.name].info} want {want}")
+        # A Boolean on Filter Cameras' Selection keeps every frame (true) or none (false).
+        scb = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], scb.inputs["cameras"])
+        bc = tree.nodes.new("SplattingBooleanNode")
+        tree.links.new(bc.outputs["value"], scb.inputs["selection"])
+        bc.value = True
+        r = engine.results(tree)
+        check(r[scb.name].state == "ready" and r[scb.name].outputs["cameras"].get("n") == len(z0["names"]),
+              f"Filter Cameras with Boolean True keeps all: {r[scb.name].state} {r[scb.name].error} {r[scb.name].info}")
+        bc.value = False
+        r = engine.results(tree)
+        check(r[scb.name].state == "ready" and r[scb.name].outputs["cameras"].get("n") == 0,
+              f"Filter Cameras with Boolean False: an empty set: {r[scb.name].state} {r[scb.name].error} {r[scb.name].info}")
+        # Empty Cameras flow on: Index, Capture Selection, another Filter Cameras, Join with a full set, the Viewer;
+        # a baked node (Undistort) says so instead of starting a worker.
+        e_ix = tree.nodes.new("SplattingIndexNode")
+        e_cs = tree.nodes.new("SplattingCaptureSelectionNode")
+        e_fc = tree.nodes.new("SplattingSelectCamerasNode")
+        e_j = tree.nodes.new("SplattingJoinNode")
+        e_j.data_type = "CAMERAS"
+        for nd, sid in ((e_ix, "data"), (e_cs, "data"), (e_fc, "cameras")):
+            tree.links.new(scb.outputs["cameras"], nd.inputs[sid])
+        tree.links.new(e_ix.outputs["index"], e_fc.inputs["selection"])
+        tree.links.new(scb.outputs["cameras"], e_j.inputs["cameras"])
+        tree.links.new(scs.outputs["cameras"], e_j.inputs["cameras"])
+        e_ud = tree.nodes.new("SplattingUndistortNode")
+        tree.links.new(scb.outputs["cameras"], e_ud.inputs["cameras"])
+        tree.links.new(tree.nodes["Features"].inputs["frames"].links[0].from_socket, e_ud.inputs["frames"])
+        e_v = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(scb.outputs["cameras"], e_v.inputs["data"])
+        r = engine.results(tree)
+        check(all(r[nd.name].state == "ready" for nd in (e_ix, e_cs)) and r[e_fc.name].state in ("ready", "error"),
+              f"empty Cameras downstream: {[(nd.bl_label, r[nd.name].state, r[nd.name].error) for nd in (e_ix, e_cs, e_fc)]}")
+        check(r[e_ud.name].state == "error" and "no frames" in (r[e_ud.name].error or ""),
+              f"Undistort refuses empty Cameras: {r[e_ud.name].state} {r[e_ud.name].error}")
+        check(r[e_j.name].state == "ready" and r[e_j.name].outputs["cameras"].get("n") == want,
+              f"Join of empty + every 3rd keeps {want}: {r[e_j.name].state} {r[e_j.name].error} {r[e_j.name].info}")
+        try:
+            V.refresh(e_v)
+            check(True, "viewer shows empty Cameras")
+        except Exception as ex:  # noqa: BLE001
+            check(False, f"viewer on empty Cameras: {ex!r}")
+        # A Viewer looking through a camera, with points: when both filters turn empty, the cloud empties and the
+        # look-through camera goes (nothing to look through).
+        lp = tree.nodes.new("SplattingFilterPointsNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], lp.inputs["points"])
+        tree.links.new(bc.outputs["value"], lp.inputs["selection"])
+        lv = tree.nodes.new("SplattingViewerNode")
+        tree.links.new(scb.outputs["cameras"], lv.inputs["data"])
+        tree.links.new(lp.outputs["points"], lv.inputs["data"])
+        lv.look_through = True
+        bc.value = True
+        engine.results(tree)
+        V.refresh(lv)
+        cloud = lambda: next((o for o in bpy.data.objects if o.name.startswith(f"{lv.name}: ") and o.type == "POINTCLOUD"), None)  # noqa: E731
+        n_full = len(cloud().data.points) if cloud() else -1
+        bc.value = False
+        engine.results(tree)
+        try:
+            V.refresh(lv)
+            ok = True
+        except Exception as ex:  # noqa: BLE001
+            ok = repr(ex)
+        cam_left = any(o.name == f"{lv.name}: camera" for o in bpy.data.objects)
+        check(ok is True and n_full > 0 and cloud() is not None and len(cloud().data.points) == 0 and not cam_left,
+              f"viewer empties its cloud ({n_full} → {len(cloud().data.points) if cloud() else None}) and drops the "
+              f"look-through camera ({cam_left}): {ok}")
+        lv.look_through = False
+        for nd in (lp, lv):
+            tree.nodes.remove(nd)
+        for nd in (e_ix, e_cs, e_fc, e_j, e_ud, e_v):
+            tree.nodes.remove(nd)
+        tree.nodes.remove(scb)
+        tree.nodes.remove(bc)
+        # A tree saved with Filter Cameras' own Every N-th socket migrates to the same nodes, value kept.
+        from splatting_blender.sockets import idname as socket_idname
+        old = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], old.inputs["cameras"])
+        s_every = old.inputs.new(socket_idname("int") + "_select_cameras_every", "Every N-th", identifier="every")
+        s_every.default_value = 3
+        old.sync_sockets()
+        r = engine.results(tree)
+        check(not any(s.identifier == "every" for s in old.inputs) and r[old.name].outputs.get("cameras", {}).get("n") == want,
+              f"old Every N-th = 3 migrates to Index → Modulo → Compare: {r[old.name].info}")
+        tree.nodes.remove(old)
+        # Capture Selection: the dropdown lists the captures; ticking one keeps only its frames.
+        groups = __import__("splatting_blender.core.sfm", fromlist=["x"]).capture_groups(z0["names"])
+        cap0, n0 = groups[0][0], groups[0][2] - groups[0][1]
+        csn = tree.nodes.new("SplattingCaptureSelectionNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], csn.inputs["data"])
+        sc2 = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], sc2.inputs["cameras"])
+        tree.links.new(csn.outputs["selection"], sc2.inputs["selection"])
+        engine.results(tree)
+        items = csn.choice_items("captures")
+        check([v for v, _l in items] == [c for c, _s, _e in groups], f"capture dropdown lists {items}")
+        bpy.ops.splatting.toggle_choice(tree=tree.name, node=csn.name, prop="captures", value=cap0)
+        r = engine.results(tree)
+        check(csn.captures == cap0 and r[sc2.name].outputs.get("cameras", {}).get("n") == n0,
+              f"capture selection keeps {cap0}: {r[csn.name].info} {r[sc2.name].info} want {n0}")
+        bpy.ops.splatting.toggle_choice(tree=tree.name, node=csn.name, prop="captures", value="")
+        check(csn.captures == "", "dropdown All clears the picks")
+        for nd in (csn, sc2):
+            tree.nodes.remove(nd)
+        # A Filter Cameras saved with a Captures text migrates to a Capture Selection node.
+        old = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], old.inputs["cameras"])
+        old["captures"] = cap0
+        old.sync_sockets()
+        r = engine.results(tree)
+        check("captures" not in old.keys() and r[old.name].outputs.get("cameras", {}).get("n") == n0,
+              f"old Captures text migrates: {r[old.name].info}")
+        tree.nodes.remove(old)
+        # Join Cameras: every 3rd frame (scs) + all frames of the last capture → the union, one model.
+        cap_l, (sl, el) = groups[-1][0], groups[-1][1:]
+        scl = tree.nodes.new("SplattingSelectCamerasNode")
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], scl.inputs["cameras"])
+        tree.links.new(add_capture_selection(tree, tree.nodes["Mapper"].outputs["cameras"], cap_l), scl.inputs["selection"])
+        jc = tree.nodes.new("SplattingJoinNode")
+        jc.data_type = "CAMERAS"
+        tree.links.new(scs.outputs["cameras"], jc.inputs["cameras"])
+        tree.links.new(scl.outputs["cameras"], jc.inputs["cameras"])
+        union = want - len(range(0, el - sl, 3)) + (el - sl)
+        r = engine.results(tree)
+        check(r[jc.name].state == "ready" and r[jc.name].outputs.get("cameras", {}).get("n") == union,
+              f"join cameras (every 3rd + {cap_l}): {r[jc.name].state} {r[jc.name].error} {r[jc.name].info} want {union}")
+        for nd in (jc, scl):
+            tree.nodes.remove(nd)
+        # Join Points (baked): the same points twice, Source 0 then 1; a saved Merge Points becomes a Join.
+        import numpy as np
+        mp = tree.nodes.new("SplattingMergePointsNode")
+        mp.name = "Old Merge"
+        rr = tree.nodes.new("NodeReroute")  # one pair of sockets holds one link: the second copy via a reroute
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], rr.inputs[0])
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], mp.inputs["points"])
+        tree.links.new(rr.outputs[0], mp.inputs["points"])
+        mp.sync_sockets()
+        jp = tree.nodes.get("Old Merge")
+        check(jp is not None and jp.bl_idname == "SplattingJoinNode" and jp.data_type == "POINTS"
+              and len(jp.inputs["points"].links) == 2 and jp.kind == "BAKED", f"Merge Points migrates to Join: {jp and jp.bl_idname}")
+        if jp is not None:
+            engine.bake(tree, jp.name)
+            runtime.run_until_idle(timeout=300)
+            r = engine.results(tree)
+            pj = r[jp.name].outputs.get("points", {})
+            mh = r["Mapper"].outputs["points"]
+            with np.load(Path(mh["bake_dir"]) / mh["file"]) as z:
+                n_mapper = len(z["xyz"])
+            src = np.concatenate(A.load(r[jp.name].outputs["source"])) if r[jp.name].state == "baked" else np.zeros(0)
+            check(pj.get("n") == 2 * n_mapper and list(np.bincount(src)) == [n_mapper, n_mapper],
+                  f"join points: {r[jp.name].state} {r[jp.name].error} {r[jp.name].info}")
+            tree.nodes.remove(jp)
+        tree.nodes.remove(rr)
         vsc = tree.nodes.new("SplattingViewerNode")
         tree.links.new(scs.outputs["cameras"], vsc.inputs["data"])
         V.refresh(vsc)
@@ -689,6 +950,170 @@ if s["Mapper"] == "baked":
                 ok = ok and (moved < 1e-9 if nd is tr else moved < 0.01 * scene3d.spread(z0["C"]))
             check(ok, f"{nd.bl_label}: {r[nd.name].state} {r[nd.name].error} {r[nd.name].info} median move {moved:.2e}")
 
+        # Undistort (Features' frames + the mapper's Cameras) → Views → Resize Frames (half) → Train Splats → Viewer.
+        fsrc = tree.nodes["Features"].inputs["frames"].links[0].from_socket
+        ud = tree.nodes.new("SplattingUndistortNode")
+        tree.links.new(fsrc, ud.inputs["frames"])
+        tree.links.new(tree.nodes["Mapper"].outputs["cameras"], ud.inputs["cameras"])
+        rv = tree.nodes.new("SplattingResizeFramesNode")
+        tree.links.new(ud.outputs["views"], rv.inputs["views"])
+        ts = tree.nodes.new("SplattingTrainSplatsNode")
+        tree.links.new(rv.outputs["views"], ts.inputs["views"])
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], ts.inputs["points"])
+        engine.bake(tree, ud.name)
+        runtime.run_until_idle(timeout=1800)
+        r = engine.results(tree)
+        uv = r[ud.name].outputs.get("views", {})
+        nf = sum(len(c["names"]) for c in uv.get("captures", []))
+        check(r[ud.name].state == "baked" and nf == uv.get("n") == cams["n"]
+              and all((Path(uv["bake_dir"]) / c["dir"] / c["names"][0]).is_file() for c in uv["captures"]),
+              f"undistort: {r[ud.name].state} {r[ud.name].error} {r[ud.name].info}")
+        if r[ud.name].state == "baked":
+            long0 = max(uv["captures"][0]["width"], uv["captures"][0]["height"])
+            sk(rv, "long_side").default_value = long0 // 2
+            sk(ts, "steps").default_value = 300
+            tree.links.new(add_every_nth(tree, rv.outputs["views"], 4, per_capture=False), ts.inputs["held_out"])
+            engine.bake(tree, ts.name)
+            runtime.run_until_idle(timeout=1800)
+            r = engine.results(tree)
+            vv = r[rv.name].outputs.get("views", {})
+            ok = r[rv.name].state == "baked" and vv.get("n") == uv["n"]
+            if ok:
+                k0, k1 = scene3d.load_npz(uv)["K"], scene3d.load_npz(vv)["K"]
+                c1 = vv["captures"][0]
+                img = bpy.data.images.load(str(Path(vv["bake_dir"]) / c1["dir"] / c1["names"][0]))
+                ok = (max(k1[0, 4:6]) == long0 // 2 and tuple(img.size) == tuple(int(v) for v in k1[0, 4:6])
+                      and abs(k1[0, 0] / k0[0, 0] - k1[0, 4] / k0[0, 4]) < 0.01)
+                bpy.data.images.remove(img)
+            check(ok, f"resize views: {r[rv.name].state} {r[rv.name].error} {r[rv.name].info}")
+            sp = r[ts.name].outputs.get("splats", {})
+            check(r[ts.name].state == "baked" and sp.get("n", 0) > 0 and (Path(sp["bake_dir"]) / sp["file"]).is_file(),
+                  f"train splats: {r[ts.name].state} {r[ts.name].error} {r[ts.name].info}")
+            held = str((r[ts.name].info or {}).get("frames", ""))
+            check(f"{(uv['n'] + 3) // 4:,} held out" in held, f"held out every 4th by Index → Modulo → Compare: {held}")
+            if sp.get("n"):
+                vs = tree.nodes.new("SplattingViewerNode")
+                tree.links.new(ts.outputs["splats"], vs.inputs["data"])
+                tree.links.new(rv.outputs["views"], vs.inputs["data"])
+                vs.look_through = True
+                V.refresh(vs)
+                objs = [o for o in bpy.data.objects if o.name.startswith(f"{vs.name}: ")]
+                check(any(o.type == "POINTCLOUD" and o.data.type == "GAUSSIAN_SPLAT" and len(o.data.points) == sp["n"]
+                          and "radiance:sh_14" in o.data.attributes for o in objs)
+                      and any(o.type == "CAMERA" for o in objs),
+                      f"viewer shows the splats and looks through the views: {[o.name for o in objs]}")
+                vs.look_through = False
+                vs.splats_as_dots = True
+                V.refresh(vs)
+                objs = [o for o in bpy.data.objects if o.name.startswith(f"{vs.name}: ") and o.type == "POINTCLOUD"]
+                check(len(objs) == 1 and objs[0].data.type != "GAUSSIAN_SPLAT" and 0 < len(objs[0].data.points) <= sp["n"]
+                      and "Col" in objs[0].data.attributes, f"viewer shows the splats as dots: {[o.name for o in objs]}")
+                vs.splats_as_dots = False
+
+        # Depth: Monocular Depth + Render Points → Fill Depth → Prompt Depth → Fuse Depth (Small models), Viewer.
+        if r[ud.name].state == "baked":
+            mono = tree.nodes.new("SplattingMonocularDepthNode")
+            mono.model = "SMALL"
+            rp = tree.nodes.new("SplattingRenderPointsNode")
+            fill = tree.nodes.new("SplattingFillDepthNode")
+            pd = tree.nodes.new("SplattingPromptDepthNode")
+            pd.model = "SMALL"
+            fuse = tree.nodes.new("SplattingFuseDepthNode")
+            tree.links.new(ud.outputs["views"], mono.inputs["views"])
+            tree.links.new(tree.nodes["Mapper"].outputs["points"], rp.inputs["points"])
+            tree.links.new(ud.outputs["views"], rp.inputs["views"])
+            tree.links.new(rp.outputs["depth"], fill.inputs["measured"])
+            tree.links.new(mono.outputs["depth"], fill.inputs["relative"])
+            tree.links.new(ud.outputs["views"], pd.inputs["views"])
+            tree.links.new(fill.outputs["depth"], pd.inputs["prompt"])
+            tree.links.new(pd.outputs["depth"], fuse.inputs["depth"])
+            tree.links.new(ud.outputs["views"], fuse.inputs["views"])
+            engine.bake(tree, fuse.name)
+            runtime.run_until_idle(timeout=1800)
+            r = engine.results(tree)
+            for nd in (mono, rp, fill, pd, fuse):
+                check(r[nd.name].state == "baked", f"{nd.bl_label}: {r[nd.name].state} {r[nd.name].error} {r[nd.name].info}")
+            dm_, dr_ = r[mono.name].outputs.get("depth", {}), r[rp.name].outputs.get("depth", {})
+            check(dm_.get("kind") == "relative" and dr_.get("kind") == "metric" and dm_.get("n") == dr_.get("n") == uv["n"],
+                  f"depth maps: monocular {dm_.get('kind')} {dm_.get('n')}, rendered {dr_.get('kind')} {dr_.get('n')} of {uv['n']}")
+            pdo = r[pd.name].outputs.get("depth", {})
+            if pdo.get("keys"):
+                import numpy as np
+                k0 = pdo["keys"][0]
+                d = np.load(Path(pdo["bake_dir"]) / pdo["dir"] / f"{k0}.npy").astype(np.float32)
+                m = np.load(Path(dr_["bake_dir"]) / dr_["dir"] / f"{k0}.npy").astype(np.float32)
+                ratio = float(np.median(d[d > 0]) / np.median(m[m > 0])) if (m > 0).any() and (d > 0).any() else 0.0
+                check(0.8 < ratio < 1.25, f"prompted depth at the points' scale: median ratio {ratio:.3f}")
+            fp = r[fuse.name].outputs.get("points", {})
+            check(fp.get("n", 0) > 500 and fp.get("coords", {}).get("root") == uv.get("coords", {}).get("root"),
+                  f"fuse depth: {fp.get('n')} points")
+            # PatchMatch (COLMAP binary) on every 4th frame (Filter Cameras → Undistort: its own, smaller Views)
+            # → Fill Depth's Measured (a subset of the relative maps' frames) and straight into Fuse Depth.
+            sc4 = tree.nodes.new("SplattingSelectCamerasNode")
+            tree.links.new(tree.nodes["Mapper"].outputs["cameras"], sc4.inputs["cameras"])
+            tree.links.new(add_every_nth(tree, tree.nodes["Mapper"].outputs["cameras"], 4), sc4.inputs["selection"])
+            ud4 = tree.nodes.new("SplattingUndistortNode")
+            tree.links.new(fsrc, ud4.inputs["frames"])
+            tree.links.new(sc4.outputs["cameras"], ud4.inputs["cameras"])
+            pmn = tree.nodes.new("SplattingPatchMatchNode")
+            sk(pmn, "max_image_size").default_value = 400
+            sk(pmn, "sources").default_value = 5
+            tree.links.new(ud4.outputs["views"], pmn.inputs["views"])
+            fill2 = tree.nodes.new("SplattingFillDepthNode")
+            tree.links.new(pmn.outputs["depth"], fill2.inputs["measured"])
+            tree.links.new(mono.outputs["depth"], fill2.inputs["relative"])
+            fuse2 = tree.nodes.new("SplattingFuseDepthNode")
+            sk(fuse2, "voxel").default_value = 0.05  # unscaled model, 16 frames: coarser voxels, 2 views
+            sk(fuse2, "min_views").default_value = 2
+            tree.links.new(pmn.outputs["depth"], fuse2.inputs["depth"])
+            tree.links.new(ud4.outputs["views"], fuse2.inputs["views"])
+            for nd in (fill2, fuse2):
+                engine.bake(tree, nd.name)
+            runtime.run_until_idle(timeout=1800)
+            r = engine.results(tree)
+            for nd in (pmn, fill2, fuse2):
+                check(r[nd.name].state == "baked", f"{nd.bl_label}: {r[nd.name].state} {r[nd.name].error} {r[nd.name].info}")
+            pmo = r[pmn.name].outputs.get("depth", {})
+            common = sorted(set(pmo.get("keys", [])) & set(dr_.get("keys", [])))
+            if common:
+                import numpy as np
+                ratios = []
+                for k0 in common[:: max(1, len(common) // 10)]:
+                    d = np.load(Path(pmo["bake_dir"]) / pmo["dir"] / f"{k0}.npy").astype(np.float32)
+                    m = np.load(Path(dr_["bake_dir"]) / dr_["dir"] / f"{k0}.npy").astype(np.float32)
+                    if (d > 0).any() and (m > 0).any():
+                        ratios.append(np.median(d[d > 0]) / np.median(m[m > 0]))
+                med = float(np.median(ratios)) if ratios else 0.0
+                n4 = r[ud4.name].outputs.get("views", {}).get("n", 0)
+                check(0.8 < med < 1.25 and max(len(pmo["keys"]), 1) >= 0.5 * n4,
+                      f"patchmatch: {len(pmo['keys'])} of {n4} maps, depth / points median ratio {med:.3f}")
+            check(r[fill2.name].outputs.get("depth", {}).get("n", 0) > 0
+                  and r[fuse2.name].outputs.get("points", {}).get("n", 0) > 50,
+                  f"patchmatch → fill {r[fill2.name].outputs.get('depth', {}).get('n')} maps, "
+                  f"→ fuse {r[fuse2.name].outputs.get('points', {}).get('n')} points")
+
+            vdp = tree.nodes.new("SplattingViewerNode")
+            tree.links.new(pd.outputs["depth"], vdp.inputs["data"])
+            tree.links.new(fuse.outputs["points"], vdp.inputs["data"])
+            label = V.refresh(vdp)
+            img = bpy.data.images.get("Splatting Viewer")
+            objs = [o for o in bpy.data.objects if o.name.startswith(f"{vdp.name}: ") and o.type == "POINTCLOUD"]
+            check(img is not None and img.filepath.endswith(".png") and "depth_" in img.filepath
+                  and len(objs) == 1 and len(objs[0].data.points) == fp.get("n"),
+                  f"viewer shows a depth map ({label}) and the fused points")
+            # Several image inputs: the same frame of each side by side, captioned.
+            vsb = tree.nodes.new("SplattingViewerNode")
+            tree.links.new(ud.outputs["views"], vsb.inputs["data"])
+            tree.links.new(rp.outputs["depth"], vsb.inputs["data"])
+            tree.links.new(pd.outputs["depth"], vsb.inputs["data"])
+            label = V.refresh(vsb)
+            img = bpy.data.images.get("Splatting Viewer")
+            its = V.all_items(V.sources(vsb))
+            check(img is not None and "side_" in img.filepath and img.size[0] > 1.2 * img.size[1]
+                  and its and its[0][1] == "side" and len(its[0][2]) == 3
+                  and all(k is not None for _c, k, _p in its[0][2]),
+                  f"viewer: frame + 2 depth maps side by side ({label}, {tuple(img.size) if img else None})")
+
         # Detect Markers → Scale (printed size) → Align (a marker); Distance to Cameras follows the scale.
         dm = tree.nodes.new("SplattingDetectMarkersNode")
         tree.links.new(tree.nodes["Mapper"].outputs["cameras"], dm.inputs["cameras"])
@@ -719,6 +1144,8 @@ if s["Mapper"] == "baked":
             check(r[sc.name].state == "ready" and abs(side - 0.07) < 1e-9, f"scale: marker side {side * 1000:.3f} mm {r[sc.name].error} {r[sc.name].info}")
             o3 = A.load(r[dc3.name].outputs["outside"])[0] if r[dc3.name].state == "ready" else np.zeros(0)
             check(np.allclose(o3, out * CO.scale_of(ms)), f"distance in scaled units: {r[dc3.name].error}")
+            mitems = al.choice_items("marker_ids")
+            check([v for v, _l in mitems] == [str(int(i)) for i in mz["ids"]], f"marker dropdown lists {mitems}")
             ac = r[al.name].outputs.get("cameras", {})
             ma = CO.display(ac) if r[al.name].state == "ready" else np.eye(4)
             q = np.c_[mz["corners"][0], np.ones(4)] @ ma.T

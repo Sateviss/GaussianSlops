@@ -551,7 +551,7 @@ def points_keep(h: dict | None) -> np.ndarray | None:
 
 
 def keep_selected_frames(rec, cams: dict) -> list[str]:
-    """Cameras through Select Cameras: deregister the frames not kept (COLMAP's `deregister_frame`, as notebook 02
+    """Cameras through Filter Cameras: deregister the frames not kept (COLMAP's `deregister_frame`, as notebook 02
     builds its PatchMatch subset). Returns their names."""
     keep = points_keep(cams)  # same mask format as Filter Points'
     if keep is None:

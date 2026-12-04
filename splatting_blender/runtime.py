@@ -39,6 +39,8 @@ def step() -> bool:
         refresh_viewers()
         _last.update(gen=engine.generation(), rev=engine.JOBS.revision)
         return True
+    if engine.JOBS.busy:
+        refresh_viewers()  # live snapshots of running bakes (Train Splats' Update Every); unchanged ones are skipped
     return False
 
 
@@ -78,7 +80,7 @@ def on_load_post(*_args):
 def sync_sockets():
     """Bring saved nodes' socket names and tooltips up to date with the add-on."""
     for tree in engine.splatting_trees():
-        for n in tree.nodes:
+        for n in list(tree.nodes):  # a copy: replaced node types (Join) swap nodes while this runs
             if engine.is_ours(n):
                 n.sync_sockets()
 
