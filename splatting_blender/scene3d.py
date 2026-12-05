@@ -372,9 +372,12 @@ def show_splats(name: str, h: dict, dots: bool = False, cameras: dict | None = N
     from .core import splats as splat_files
 
     path = Path(h.get("bake_dir") or "") / (h.get("ply") or h["file"])
+    keep = keep_of(h)  # Filter Splats
     if dots:
         z = splat_files.read_dots(path)
         sel = z["opacity"] >= DOT_MIN_OPACITY
+        if keep is not None:
+            sel &= keep
         xyz, rgb = z["position"][sel], z["rgb"][sel]
         n = len(xyz)
         pc = bpy.data.pointclouds.new(name)
@@ -392,6 +395,8 @@ def show_splats(name: str, h: dict, dots: bool = False, cameras: dict | None = N
         _orient(obj, h)
         return obj
     z = splat_files.read(path)
+    if keep is not None:
+        z = {k: v[keep] for k, v in z.items()}
     n = len(z["position"])
     pc = bpy.data.pointclouds.new(name)
     pc.resize(n)

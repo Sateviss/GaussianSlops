@@ -90,8 +90,10 @@ class SplattingNode:
     perf_props: tuple = ()  # (property, preference key or None)
     required_inputs: tuple = ()
     # Array input → the data input whose elements it covers: a single value linked there (e.g. a Boolean) becomes
-    # an Array of that value on the data, one per element.
+    # an Array of that value on the data, one per element, and a field is made on that data. Parameter sockets
+    # may be listed too (fields only).
     array_inputs: dict = {}
+    field_math = False  # math nodes: field inputs make the output a field (engine._field_output)
     inputs_def: tuple = ()  # (identifier, label, link type, multi)
     params_def: tuple = ()  # (identifier, label, "float"/"int"/"bool", property options incl. default;
     #                          array=True: also takes an Array, per element)
@@ -208,14 +210,26 @@ class SplattingNode:
         return out
 
     def fill_arrays(self, inputs: dict) -> dict:
-        """Single values on the array_inputs as Arrays on their data (left as they are while it is unlinked)."""
-        for sid, data_id in self.array_inputs.items():
-            h, data = inputs.get(sid), inputs.get(data_id)
-            if h and "value" in h and data:
-                from .points import fill_array
+        """Single values and fields on the array_inputs as Arrays on their data (left as they are while it is
+        unlinked)."""
+        return self._fill(inputs, inputs)
 
-                inputs = {**inputs, sid: fill_array(data, h)}
-        return inputs
+    def fill_values(self, values: dict, inputs: dict) -> dict:
+        """The same for parameter sockets named in array_inputs (Set Point Colour's Colour)."""
+        return self._fill(values, inputs)
+
+    def _fill(self, target: dict, inputs: dict) -> dict:
+        from .points import fill_array, fill_field
+
+        for sid, data_id in self.array_inputs.items():
+            h, data = target.get(sid), inputs.get(data_id)
+            if not (isinstance(h, dict) and data):
+                continue
+            if "value" in h and target is inputs:
+                target = {**target, sid: fill_array(data, h)}
+            elif h.get("type") == "field":
+                target = {**target, sid: fill_field(data, h)}
+        return target
 
     def convert_inputs(self, inputs: dict) -> dict:
         return inputs

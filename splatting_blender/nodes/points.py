@@ -4,6 +4,7 @@ Compare → Filter Points."""
 from __future__ import annotations
 
 import hashlib
+from functools import partial
 from pathlib import Path
 
 import bpy
@@ -186,35 +187,42 @@ class SplattingFilterPointsNode(SplattingNode, bpy.types.Node):
     required_inputs = ("points",)
 
     def compute(self, inputs, values):
-        pts, sel = inputs["points"], inputs.get("selection")
-        if not sel:
-            n = element_groups(pts)[0][1]
-            return {"points": pts}, {"kept": f"{n:,} of {n:,} points (no Selection: all)"}
-        if sel.get("domain") not in same_points(pts):
-            raise NodeError("Selection must be an Array on these Points (measured on the Points linked here)")
-        try:
-            a = arrays.load(sel)[0]
-        except arrays.ArrayError as e:
-            raise NodeError(str(e)) from e
-        if a.dtype != np.bool_:
-            raise NodeError("Selection must be yes/no: turn the measure into one with Compare")
-        before = keep_mask(pts)
-        if before is None:
-            keep = a.copy()
-        else:
-            if int(before.sum()) != len(a):
-                raise NodeError(f"Selection has {len(a)} values for {int(before.sum())} points")
-            keep = before.copy()
-            keep[before] = a
-        n0 = int(pts.get("n") or len(a))
-        tag = hashlib.sha1(f"{pts['hash']}|{sel.get('hash')}".encode()).hexdigest()[:16]
-        out = {k: v for k, v in pts.items() if k not in ("hash", "ready", "domain", "aliases")}
-        src = pts.get("source", pts["hash"])  # the unfiltered Points the mask runs over
-        out.update(n=int(keep.sum()), source=src,
-                   keep=dict(type="array", domain=src, dtype="bool", hash=f"keep_{tag}",
-                             groups=[dict(id="all", n=len(keep))], values=[keep]))
-        return {"points": out}, {"kept": f"{int(a.sum()):,} of {n0 if before is None else len(a):,} points "
-                                         f"({a.mean() if len(a) else 0:.0%})"}
+        out, info = apply_selection(inputs["points"], inputs.get("selection"), "points")
+        return {"points": out}, info
+
+
+def apply_selection(h: dict, sel: dict | None, noun: str) -> tuple[dict, dict]:
+    """Points or Splats with the elements `sel` marks true kept: the same file plus a kept-element mask over it
+    (`keep`, `source` = the unfiltered handle's hash). No Selection: all."""
+    if not sel:
+        n = element_groups(h)[0][1]
+        return h, {"kept": f"{n:,} of {n:,} {noun} (no Selection: all)"}
+    if sel.get("domain") not in same_points(h):
+        raise NodeError(f"Selection must be an Array on these {noun.capitalize()} (measured on the "
+                        f"{noun.capitalize()} linked here)")
+    try:
+        a = arrays.load(sel)[0]
+    except arrays.ArrayError as e:
+        raise NodeError(str(e)) from e
+    if a.dtype != np.bool_:
+        raise NodeError("Selection must be yes/no: turn the measure into one with Compare")
+    before = keep_mask(h)
+    if before is None:
+        keep = a.copy()
+    else:
+        if int(before.sum()) != len(a):
+            raise NodeError(f"Selection has {len(a)} values for {int(before.sum())} {noun}")
+        keep = before.copy()
+        keep[before] = a
+    n0 = int(h.get("n") or len(a))
+    tag = hashlib.sha1(f"{h['hash']}|{sel.get('hash')}".encode()).hexdigest()[:16]
+    out = {k: v for k, v in h.items() if k not in ("hash", "ready", "domain", "aliases")}
+    src = h.get("source", h["hash"])  # the unfiltered handle the mask runs over
+    out.update(n=int(keep.sum()), source=src,
+               keep=dict(type="array", domain=src, dtype="bool", hash=f"keep_{tag}",
+                         groups=[dict(id="all", n=len(keep))], values=[keep]))
+    return out, {"kept": f"{int(a.sum()):,} of {n0 if before is None else len(a):,} {noun} "
+                         f"({a.mean() if len(a) else 0:.0%})"}
 
 
 class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
@@ -238,6 +246,7 @@ class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
     output_tips = {"points": "The same points, shown in these colours by the Viewer. Arrays measured on the input "
                              "Points still fit them, and Filter Points keeps the colours"}
     required_inputs = ("points",)
+    array_inputs = {"colour": "points"}  # a field linked to Colour is made on these Points
 
     def compute(self, inputs, values):
         pts, col = inputs["points"], values["colour"]
@@ -265,9 +274,11 @@ class SplattingSetPointColourNode(SplattingNode, bpy.types.Node):
 
 
 class SplattingRandomValueNode(SplattingNode, bpy.types.Node):
-    """A random number per point (or per frame of Cameras), as an Array on them: e.g. Boolean with Probability 0.1
-    → Filter Points keeps a random tenth. Each element keeps its value whatever was filtered before (the values
-    are drawn over the whole points file), so a subsample stays put while thresholds change"""
+    """A random number per element. With nothing linked it is a field: the node it reaches makes it on its own
+    data (Filter Points' Selection: one per point; through Math or Compare too), like Geometry Nodes' Random
+    Value. With Points or Cameras linked it is an Array on them. On Points each point keeps its value whatever
+    was filtered before (the values are drawn over the whole points file), so a subsample stays put while
+    thresholds change"""
 
     bl_idname = "SplattingRandomValueNode"
     bl_label = "Random Value"
@@ -277,20 +288,26 @@ class SplattingRandomValueNode(SplattingNode, bpy.types.Node):
     node_type = "random_value"
     node_version = 1
     inputs_def = (("points", "Points", "points", False), ("cameras", "Cameras", "cameras", False))
-    input_tips = {"points": "Points to give a random value each (link this or Cameras)",
-                  "cameras": "Cameras to give a random value per frame (link this or Points)"}
+    input_tips = {"points": "Points to give a random value each (optional: unlinked, the output is a field)",
+                  "cameras": "Cameras to give a random value per frame (optional: unlinked, the output is a field)"}
     params_def = (
         ("min", "Min", "float", dict(default=0.0, soft_min=-100.0, soft_max=100.0,
                                      description="Smallest value (Float: included; Integer: included)")),
         ("max", "Max", "float", dict(default=1.0, soft_min=-100.0, soft_max=100.0,
                                      description="Largest value (Float: excluded; Integer: included)")),
+        ("mean", "Mean", "float", dict(default=1.0, soft_min=-100.0, soft_max=100.0,
+                                       description="Normal: the centre. Exponential, Poisson: the average. "
+                                                   "Log-Normal: the median")),
+        ("std_dev", "Std Dev", "float", dict(default=0.25, min=0.0, soft_max=100.0,
+                                             description="Normal: the spread. Log-Normal: the spread of the "
+                                                         "logarithm (0.1 ≈ ±10 %)")),
         ("probability", "Probability", "float", dict(default=0.5, min=0.0, max=1.0, subtype="FACTOR",
                                                      description="Boolean: share of elements that are true")),
         ("seed", "Seed", "int", dict(default=0, min=0, description="Another seed draws other values")),
     )
     outputs_def = (("value", "Value", "array"),)
-    output_tips = {"value": "One random value per point or frame: a Selection in Boolean mode (Filter Points), "
-                            "else a measure for Compare"}
+    output_tips = {"value": "One random value per element: a Selection in Boolean mode (Filter Points), else a "
+                            "measure for Compare or Math. Unlinked inputs: a field, made where it's used"}
     hashed_props = ("data_type",)
 
     def _sync_type(self, context):
@@ -300,56 +317,86 @@ class SplattingRandomValueNode(SplattingNode, bpy.types.Node):
     data_type: bpy.props.EnumProperty(
         name="Type", default="BOOL", update=_sync_type,
         items=[("BOOL", "Boolean", "True with the given Probability: a random subsample"),
-               ("FLOAT", "Float", "Uniform between Min and Max"),
-               ("INT", "Integer", "Whole numbers from Min to Max")])
+               ("FLOAT", "Float", "A number from the chosen distribution"),
+               ("INT", "Integer", "A whole number from the chosen distribution")])
+    float_distribution: bpy.props.EnumProperty(
+        name="Distribution", default="UNIFORM", update=_sync_type,
+        items=[("UNIFORM", "Uniform", "Every value between Min and Max equally likely"),
+               ("NORMAL", "Normal", "Bell curve around Mean, Std Dev wide"),
+               ("EXPONENTIAL", "Exponential", "Positive values, small ones most likely, averaging Mean"),
+               ("LOG_NORMAL", "Log-Normal", "Positive values around a Median, spread by a factor (sizes, "
+                                            "durations)")])
+    int_distribution: bpy.props.EnumProperty(
+        name="Distribution", default="UNIFORM", update=_sync_type,
+        items=[("UNIFORM", "Uniform", "Every whole number from Min to Max equally likely"),
+               ("POISSON", "Poisson", "Counts averaging Mean (0, 1, 2, …)")])
+
+    def distribution(self) -> str:
+        return {"FLOAT": self.float_distribution, "INT": self.int_distribution}.get(self.data_type, "UNIFORM")
+
+    def used_params(self) -> set:
+        if self.data_type == "BOOL":
+            return {"probability", "seed"}
+        return {"seed"} | {"UNIFORM": {"min", "max"}, "NORMAL": {"mean", "std_dev"}, "EXPONENTIAL": {"mean"},
+                           "LOG_NORMAL": {"mean", "std_dev"}, "POISSON": {"mean"}}[self.distribution()]
 
     def sync_sockets(self):
         super().sync_sockets()
+        used = self.used_params()
         for s in self.inputs:
-            if s.identifier in ("min", "max"):
-                s.enabled = self.data_type != "BOOL"
-            elif s.identifier == "probability":
-                s.enabled = self.data_type == "BOOL"
+            if s.identifier in ("min", "max", "mean", "std_dev", "probability"):
+                s.enabled = s.identifier in used
+            if s.identifier == "mean":
+                s.name = "Median" if self.distribution() == "LOG_NORMAL" else "Mean"
 
     def hashed_settings(self, values):
         out = super().hashed_settings(values)
-        drop = ("min", "max") if self.data_type == "BOOL" else ("probability",)
-        return {k: v for k, v in out.items() if k not in drop}
+        out = {k: v for k, v in out.items() if k in self.used_params() or k not in
+               ("min", "max", "mean", "std_dev", "probability")}
+        if self.distribution() != "UNIFORM":  # uniform draws hash as before distributions existed
+            out["distribution"] = self.distribution()
+        return out
 
     def draw_settings(self, context, layout):
         layout.prop(self, "data_type", text="")
+        if self.data_type != "BOOL":
+            layout.prop(self, "float_distribution" if self.data_type == "FLOAT" else "int_distribution", text="")
 
     def compute(self, inputs, values):
         pts, cams = inputs.get("points"), inputs.get("cameras")
         linked = [s for s in self.inputs if s.identifier in ("points", "cameras") and s.is_linked]
-        if len(linked) != 1:
-            raise NodeError("link Points or Cameras (one of them)")
-        if not (pts or cams):
-            raise NodeError(f"{linked[0].name}: the linked node has an error")
+        if len(linked) > 1:
+            raise NodeError("link Points or Cameras (one of them), or neither for a field")
         mode = self.data_type
         dtype = {"BOOL": "bool", "INT": "int", "FLOAT": "float"}[mode]
         args = (mode, int(values.get("seed", 0)), float(values.get("min", 0.0)), float(values.get("max", 1.0)),
-                float(values.get("probability", 0.5)))  # disabled sockets pass no value
-        if pts:
-            try:
-                with np.load(points_file(pts)) as z:
-                    n = len(z["xyz"])
-            except (OSError, KeyError) as e:
-                raise NodeError(f"can't read the points: {e}") from e
-            out = point_array(pts, "random", dtype, arrays.random_values(n, *args))
-            what = "points"
-        else:
-            names = camera_arrays(cams, ("names",))["names"]
-            v = arrays.random_values(len(names), *args)
-            groups = capture_groups(names)
-            out = arrays.make(cams["hash"], [dict(id=c) for c, _s, _e in groups], [v[s:e] for _c, s, e in groups])
-            what = "frames"
+                float(values.get("probability", 0.5)), self.distribution(), float(values.get("mean", 1.0)),
+                float(values.get("std_dev", 0.25)))  # disabled sockets pass no value
+        if not linked:
+            what = {"BOOL": f"true for {args[4]:.0%}", "FLOAT": self.distribution().replace("_", "-").lower(),
+                    "INT": self.distribution().lower() + " integers"}[mode]
+            return {"value": dict(type="field", fn=partial(random_on, args, dtype))}, {"field": what}
+        if not (pts or cams):
+            raise NodeError(f"{linked[0].name}: the linked node has an error")
+        out = random_on(args, dtype, pts or cams)
+        what = "points" if pts else "frames"
         got = np.concatenate(arrays.load(out)) if arrays.load(out) else np.zeros(0)
         if mode == "BOOL":
             info = f"{int(got.sum()):,} of {len(got):,} {what} true ({got.mean() if len(got) else 0:.1%})"
         else:
             info = f"{len(got):,} {what}, {got.min() if len(got) else 0:.4g} … {got.max() if len(got) else 0:.4g}"
         return {"value": out}, {"values": info}
+
+
+def random_on(args: tuple, dtype: str, data: dict) -> dict:
+    """Random values (arrays.random_values `args`) as an Array on `data`: Points (drawn over the whole points
+    file, so each point keeps its value through filters), else one per frame, grouped like Index."""
+    if data.get("type") in ("points", "splats"):
+        return point_array(data, "random", dtype, arrays.random_values(file_count(data), *args))
+    groups = element_groups(data)
+    v = arrays.random_values(sum(c for _g, c in groups), *args).astype(arrays.DTYPES[dtype])
+    cuts = np.cumsum([0] + [c for _g, c in groups])
+    return arrays.make(data["hash"], [dict(id=g) for g, _c in groups], [v[s:e] for s, e in zip(cuts[:-1], cuts[1:])])
 
 
 def capture_counts(h: dict) -> list[tuple[str, int]]:
@@ -367,16 +414,42 @@ def capture_counts(h: dict) -> list[tuple[str, int]]:
 def element_groups(h: dict) -> list[tuple[str, int]]:
     """(group id, elements) in the order Arrays on this handle are grouped: Points ("all", kept points), else
     capture_counts."""
-    if h.get("type") == "points":
+    if h.get("type") in ("points", "splats"):
         keep = keep_mask(h)
         if keep is not None:
             return [("all", int(keep.sum()))]
-        try:
-            with np.load(points_file(h)) as z:
-                return [("all", len(z["xyz"]))]
-        except (OSError, KeyError) as e:
-            raise NodeError(f"can't read the points: {e}") from e
+        return [("all", file_count(h))]
     return capture_counts(h)
+
+
+def file_count(h: dict) -> int:
+    """Elements in a Points or Splats file (all of them, before any Filter)."""
+    try:
+        if h.get("type") == "splats":
+            from ..core import splats as splat_files
+
+            return splat_files.count(splat_file(h))
+        with np.load(points_file(h)) as z:
+            return len(z["xyz"])
+    except (OSError, KeyError, ValueError) as e:
+        raise NodeError(f"can't read the {h.get('type')}: {e}") from e
+
+
+def splat_file(h: dict) -> Path:
+    return Path(h.get("bake_dir") or "") / (h.get("ply") or h["file"])
+
+
+def fill_field(data: dict, field: dict) -> dict:
+    """A field made into an Array on `data` (arrays.is_field)."""
+    tag = hashlib.sha1(f"{field.get('hash')}|{data.get('hash')}".encode()).hexdigest()[:16]
+    if not data.get("ready", True):
+        return dict(type="array", domain=data.get("hash"), ready=False, hash=f"field_{tag}", groups=[])
+    try:
+        out = dict(field["fn"](data))
+    except arrays.ArrayError as e:
+        raise NodeError(str(e)) from e
+    out.update(hash=f"field_{tag}", ready=True)
+    return out
 
 
 def fill_array(data: dict, single: dict) -> dict:
@@ -439,11 +512,11 @@ class SplattingIndexNode(_DataNode, bpy.types.Node):
 
     def compute(self, inputs, values):
         h = self.data(inputs)
-        if h.get("type") == "points":
+        if h.get("type") in ("points", "splats"):
             n = element_groups(h)[0][1]
             idx = np.arange(n, dtype=np.int64)
             outs = {k: arrays.make(h["hash"], [dict(id="all")], [idx]) for k in ("index", "capture_index")}
-            return outs, {"elements": f"{n:,} points"}
+            return outs, {"elements": f"{n:,} {'points' if h['type'] == 'points' else 'splats'}"}
         counts = capture_counts(h)
         defs = [dict(id=c) for c, _n in counts]
         starts = np.cumsum([0] + [n for _c, n in counts])

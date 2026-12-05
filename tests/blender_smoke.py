@@ -479,6 +479,38 @@ if s["Mapper"] == "baked":
         r = engine.results(tree)
         check(r[fpb.name].state == "ready" and r[fpb.name].outputs["points"].get("n") == 0,
               f"Filter Points with Boolean False: an empty set: {r[fpb.name].state} {r[fpb.name].error} {r[fpb.name].info}")
+        # Random Value with nothing linked is a field: made on the Points it reaches, directly or through Compare,
+        # with the same values as the Array a Random Value linked to those Points gives.
+        rv = tree.nodes.new("SplattingRandomValueNode")
+        next(s for s in rv.inputs if s.identifier == "probability").default_value = 0.25
+        tree.links.new(rv.outputs["value"], fpb.inputs["selection"])
+        rv_a = tree.nodes.new("SplattingRandomValueNode")
+        next(s for s in rv_a.inputs if s.identifier == "probability").default_value = 0.25
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], rv_a.inputs["points"])
+        r = engine.results(tree)
+        got_a = int(np.concatenate(A.load(r[rv_a.name].outputs["value"])).sum())
+        n_f = r[fpb.name].outputs["points"].get("n")
+        check(r[fpb.name].state == "ready" and n_f == got_a and 0.2 < n_f / len(e) < 0.3,
+              f"Random Value field on Filter Points keeps {n_f} (Array version {got_a}) of {len(e)}: {r[fpb.name].error}")
+        rv.data_type = "FLOAT"
+        rv.float_distribution = "NORMAL"
+        rv_c = tree.nodes.new("SplattingCompareNode")
+        rv_c.operation = "GREATER_THAN"
+        tree.links.new(rv.outputs["value"], next(s for s in rv_c.inputs if s.identifier == "a"))
+        next(s for s in rv_c.inputs if s.identifier == "b").default_value = 1.0  # the default Mean
+        tree.links.new(rv_c.outputs["value"], fpb.inputs["selection"])
+        r = engine.results(tree)
+        n_f = r[fpb.name].outputs.get("points", {}).get("n") or 0
+        check(r[rv_c.name].state == "ready" and r[fpb.name].state == "ready" and 0.4 < n_f / len(e) < 0.6,
+              f"normal field through Compare keeps {n_f} of {len(e)}: {r[fpb.name].state} {r[fpb.name].error}")
+        rv_s = tree.nodes.new("SplattingRollingNode")
+        tree.links.new(rv.outputs["value"], rv_s.inputs["array"])
+        r = engine.results(tree)
+        check(r[rv_s.name].state == "error" and "field" in (r[rv_s.name].error or ""),
+              f"a field without data says so: {r[rv_s.name].state} {r[rv_s.name].error}")
+        for nd in (rv, rv_a, rv_c, rv_s):
+            tree.nodes.remove(nd)
+        tree.links.new(bn.outputs["value"], fpb.inputs["selection"])
         # Empty Points flow on: Point Attributes, Index, another Filter Points and the Viewer take them.
         e_pa = tree.nodes.new("SplattingPointAttributesNode")
         e_ix = tree.nodes.new("SplattingIndexNode")
@@ -773,6 +805,14 @@ if s["Mapper"] == "baked":
         r = engine.results(tree)
         check(r[scb.name].state == "ready" and r[scb.name].outputs["cameras"].get("n") == 0,
               f"Filter Cameras with Boolean False: an empty set: {r[scb.name].state} {r[scb.name].error} {r[scb.name].info}")
+        rvc = tree.nodes.new("SplattingRandomValueNode")
+        tree.links.new(rvc.outputs["value"], scb.inputs["selection"])
+        r = engine.results(tree)
+        n_c = r[scb.name].outputs.get("cameras", {}).get("n") or 0
+        check(r[scb.name].state == "ready" and 0.3 < n_c / len(z0["names"]) < 0.7,
+              f"Random Value field on Filter Cameras keeps {n_c} of {len(z0['names'])}: {r[scb.name].error}")
+        tree.nodes.remove(rvc)
+        tree.links.new(bc.outputs["value"], scb.inputs["selection"])
         # Empty Cameras flow on: Index, Capture Selection, another Filter Cameras, Join with a full set, the Viewer;
         # a baked node (Undistort) says so instead of starting a worker.
         e_ix = tree.nodes.new("SplattingIndexNode")
@@ -1009,6 +1049,58 @@ if s["Mapper"] == "baked":
                 check(len(objs) == 1 and objs[0].data.type != "GAUSSIAN_SPLAT" and 0 < len(objs[0].data.points) <= sp["n"]
                       and "Col" in objs[0].data.attributes, f"viewer shows the splats as dots: {[o.name for o in objs]}")
                 vs.splats_as_dots = False
+                # Splat cleanup: Splat Attributes → Compare → Filter Splats (instant); Neighbour Distance (baked) on
+                # the filtered splats; a Random Value field on Filter Splats; the Viewer draws only the kept ones.
+                sa = tree.nodes.new("SplattingSplatAttributesNode")
+                tree.links.new(ts.outputs["splats"], sa.inputs["splats"])
+                sc = tree.nodes.new("SplattingCompareNode")
+                sc.operation = "GREATER_EQUAL"
+                tree.links.new(sa.outputs["opacity"], next(s for s in sc.inputs if s.identifier == "a"))
+                next(s for s in sc.inputs if s.identifier == "b").default_value = 0.05
+                fs = tree.nodes.new("SplattingFilterSplatsNode")
+                tree.links.new(ts.outputs["splats"], fs.inputs["splats"])
+                tree.links.new(sc.outputs["value"], fs.inputs["selection"])
+                r = engine.results(tree)
+                op = A.load(r[sa.name].outputs["opacity"])[0] if r[sa.name].state == "ready" else np.zeros(0)
+                want_s = int((op >= 0.05).sum())
+                fso = r[fs.name].outputs.get("splats", {})
+                check(r[sa.name].state == "ready" and len(op) == sp["n"] and r[fs.name].state == "ready"
+                      and fso.get("n") == want_s and 0 < want_s <= sp["n"],
+                      f"Filter Splats by opacity keeps {fso.get('n')} of {sp['n']} (want {want_s}): {r[fs.name].error} {r[sa.name].info}")
+                nd_ = tree.nodes.new("SplattingNeighbourDistanceNode")
+                tree.links.new(fs.outputs["splats"], nd_.inputs["splats"])
+                engine.bake(tree, nd_.name)
+                runtime.run_until_idle(timeout=600)
+                r = engine.results(tree)
+                dist = r[nd_.name].outputs.get("distance", {})
+                dv = A.load(dist)[0] if r[nd_.name].state == "baked" else np.zeros(0)
+                check(r[nd_.name].state == "baked" and len(dv) == want_s and (dv > 0).mean() > 0.9,
+                      f"neighbour distance on the filtered splats: {r[nd_.name].state} {r[nd_.name].error} {r[nd_.name].info}")
+                fs2 = tree.nodes.new("SplattingFilterSplatsNode")
+                tree.links.new(fs.outputs["splats"], fs2.inputs["splats"])
+                c2 = tree.nodes.new("SplattingCompareNode")
+                c2.operation = "LESS_EQUAL"
+                tree.links.new(nd_.outputs["distance"], next(s for s in c2.inputs if s.identifier == "a"))
+                next(s for s in c2.inputs if s.identifier == "b").default_value = float(np.median(dv)) if len(dv) else 0.0
+                tree.links.new(c2.outputs["value"], fs2.inputs["selection"])
+                r = engine.results(tree)
+                n2 = r[fs2.name].outputs.get("splats", {}).get("n")
+                check(r[fs2.name].state == "ready" and n2 == int((dv <= np.median(dv)).sum()),
+                      f"Filter Splats by neighbour distance keeps {n2} of {want_s}: {r[fs2.name].error}")
+                vs2 = tree.nodes.new("SplattingViewerNode")
+                tree.links.new(fs2.outputs["splats"], vs2.inputs["data"])
+                V.refresh(vs2)
+                objs = [o for o in bpy.data.objects if o.name.startswith(f"{vs2.name}: ") and o.type == "POINTCLOUD"]
+                check(len(objs) == 1 and len(objs[0].data.points) == n2,
+                      f"viewer draws only the kept splats: {[(o.name, len(o.data.points)) for o in objs]} want {n2}")
+                rvs = tree.nodes.new("SplattingRandomValueNode")
+                tree.links.new(rvs.outputs["value"], fs2.inputs["selection"])
+                r = engine.results(tree)
+                n3 = r[fs2.name].outputs.get("splats", {}).get("n") or 0
+                check(r[fs2.name].state == "ready" and 0.35 < n3 / max(want_s, 1) < 0.65,
+                      f"Random Value field on Filter Splats keeps {n3} of {want_s}: {r[fs2.name].error}")
+                for x in (sa, sc, fs, nd_, fs2, c2, vs2, rvs):
+                    tree.nodes.remove(x)
 
         # Depth: Monocular Depth + Render Points → Fill Depth → Prompt Depth → Fuse Depth (Small models), Viewer.
         if r[ud.name].state == "baked":

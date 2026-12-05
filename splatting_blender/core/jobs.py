@@ -225,8 +225,14 @@ class JobManager:
 
     def _spawn(self, j: Job) -> None:
         prep = j.prepare()
-        if prep.get("skip"):  # already baked by the time it was its turn
+        if prep.get("skip") or (Path(prep["final_dir"]) / "result.json").is_file():  # baked by the time it was its turn
             self._end(j, "done")
+            return
+        twin = next((o for o in self.jobs if o is not j and o.state == "running"
+                     and (o.node_type, o.hash) == (prep["node_type"], prep["hash"])), None)
+        if twin:  # another node with the same settings is baking this very folder: wait for it, then reuse it
+            j.deps.add(twin.key)
+            self.revision += 1
             return
         j.node_type, j.hash = prep["node_type"], prep["hash"]
         j.out_dir, j.final_dir = Path(prep["out_dir"]), Path(prep["final_dir"])

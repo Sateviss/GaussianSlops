@@ -67,3 +67,59 @@ def merge(job: Job) -> dict:
     source = dict(type="array", domain_of="points", dtype="int",
                   groups=[dict(id="all", n=n, file="points.npz", key="source")])
     return dict(outputs={"points": pts, "source": source}, info=info)
+
+
+def read_xyz(h: dict) -> np.ndarray:
+    """Positions of a Points (npz `xyz`) or Splats (PLY x y z) file, all of them."""
+    path = Path(h["bake_dir"]) / (h.get("ply") or h["file"])
+    if h.get("type") == "splats":
+        from .environment import read_splats
+
+        return read_splats(path)["means"]
+    with np.load(path) as z:
+        return z["xyz"]
+
+
+def neighbour_distances(xyz: np.ndarray, k: int, chunk: int = 500_000, progress=None) -> np.ndarray:
+    """Mean distance of each position to its `k` nearest others (KD-tree on all cores, queried in chunks so RAM
+    stays low: notebook 03's isolation measure)."""
+    from scipy.spatial import cKDTree
+
+    n = len(xyz)
+    out = np.zeros(n, np.float32)
+    if n < 2:
+        return out
+    k = min(k, n - 1)
+    tree = cKDTree(xyz)
+    for s in range(0, n, chunk):
+        d, _ = tree.query(xyz[s:s + chunk], k=k + 1, workers=-1)
+        out[s:s + chunk] = d[:, 1:].mean(1)
+        if progress:
+            progress(min(s + chunk, n) / n)
+    return out
+
+
+@node("neighbour_distance")
+def neighbour_distance(job: Job) -> dict:
+    h = job.input("splats", required=False) or job.input("points", required=False)
+    if not h:
+        raise JobError("link Splats or Points")
+    noun = "Gaussians" if h.get("type") == "splats" else "points"
+    job.progress.set(message=f"reading the {noun}", fraction=0.02)
+    xyz = read_xyz(h).astype(np.float64)
+    keep = points_keep(h)
+    if keep is not None:
+        xyz = xyz[keep]
+    k = int(job.settings.get("k", 20))
+    job.progress.set(message=f"KD-tree on {len(xyz):,} {noun}", fraction=0.05)
+    d = neighbour_distances(xyz, k, progress=lambda f: job.progress.set(
+        message=f"{k} nearest neighbours of {len(xyz):,} {noun}", fraction=0.05 + 0.9 * f))
+    d *= float(np.cbrt(abs(np.linalg.det(coords_matrix(h)[:3, :3])))) or 1.0  # scene units
+    np.savez(job.out_dir / "distance.npz", distance=d)
+    info = {noun: f"{len(d):,}"}
+    if len(d):
+        info["distance"] = (f"median {np.median(d):.3g} · 99th percentile {np.percentile(d, 99):.3g} · "
+                            f"mean + 2 std {d.mean() + 2 * d.std():.3g}")
+    dist = dict(type="array", domain=h["hash"], dtype="float",
+                groups=[dict(id="all", n=len(d), file="distance.npz", key="distance")])
+    return dict(outputs={"distance": dist}, info=info)

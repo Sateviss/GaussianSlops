@@ -200,6 +200,28 @@ def test_worker_pick_frames_writes_planned_frames(tmp_path):
     assert not BakeStore(tmp_path).partial_dir("pick_frames", "hw").exists()
 
 
+def test_job_manager_twins_share_one_bake(tmp_path):
+    """Two nodes with the same type and hash queued together: one worker runs, the other waits and reuses it."""
+    import cv2
+
+    video = tmp_path / "clip.avi"
+    vw = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30, (64, 48))
+    for i in range(10):
+        vw.write(np.full((48, 64, 3), i * 8, np.uint8))
+    vw.release()
+    cap = dict(id="dir/clip", kind="video", path=str(video), probe=dict(frame_count=10))
+    plan = dict(captures=[dict(cap, indices=[0, 5], times=[0.0, 0.167])])
+    jm = JobManager()
+    for name in ("a", "b"):
+        jm.enqueue(("t", name), name, False, set(),
+                   _prep(tmp_path, "pick_frames", "same", sys.executable, {}, {"jpeg_quality": 90}, plan))
+    _wait(jm)
+    a, b = jm.last(("t", "a")), jm.last(("t", "b"))
+    assert a.state == "done" and b.state == "done", (a.error, b.error)
+    assert ("t", "a") in b.deps and not b.started  # b never ran a worker of its own
+    assert (BakeStore(tmp_path).final_dir("pick_frames", "same") / "result.json").is_file()
+
+
 def test_random_values():
     a = arrays.random_values(10000, "BOOL", 3, 0, 1, 0.1)
     assert a.dtype == np.bool_ and 0.08 < a.mean() < 0.12
@@ -209,4 +231,16 @@ def test_random_values():
     assert f.min() >= -2.0 and f.max() < 5.0
     i = arrays.random_values(1000, "INT", 0, 1, 3, 0.5)
     assert set(np.unique(i)) == {1, 2, 3}
+    rv = lambda mode, dist, mean, sd: arrays.random_values(20000, mode, 1, 0, 1, 0.5, dist, mean, sd)  # noqa: E731
+    n = rv("FLOAT", "NORMAL", 3.0, 0.5)
+    assert abs(n.mean() - 3.0) < 0.02 and abs(n.std() - 0.5) < 0.02
+    x = rv("FLOAT", "EXPONENTIAL", 2.0, 0.0)
+    assert x.min() >= 0 and abs(x.mean() - 2.0) < 0.06
+    ln = rv("FLOAT", "LOG_NORMAL", 5.0, 0.1)
+    assert ln.min() > 0 and abs(np.median(ln) - 5.0) < 0.05
+    p = rv("INT", "POISSON", 4.0, 0.0)
+    assert p.dtype.kind == "i" and abs(p.mean() - 4.0) < 0.06
+    # uniform draws are the same with or without the distribution arguments (hashes and values stay)
+    assert (arrays.random_values(50, "FLOAT", 0, -2.0, 5.0, 0.5, "UNIFORM", 9, 9)
+            == arrays.random_values(50, "FLOAT", 0, -2.0, 5.0, 0.5)).all()
 

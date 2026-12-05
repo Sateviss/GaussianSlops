@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from ..runtime import Job, JobError, node
+from .sfm import points_keep
 
 # Cube faces in Blender world axes: (forward, up). Right = forward × up.
 FACES = (((1, 0, 0), (0, 0, 1)), ((-1, 0, 0), (0, 0, 1)), ((0, 1, 0), (0, 0, 1)), ((0, -1, 0), (0, 0, 1)),
@@ -143,6 +144,9 @@ def environment_from_splats(job: Job) -> dict:
     t0 = time.time()
     job.progress.set(message="loading the splats", fraction=0.05)
     z = read_splats(path)
+    keep = points_keep(sp)  # Filter Splats
+    if keep is not None:
+        z = {k: v[keep] for k, v in z.items()}
     n = len(z["means"])
     if n == 0:
         raise JobError("the Splats are empty")

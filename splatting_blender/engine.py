@@ -186,7 +186,7 @@ class _Evaluator:
                 h = hs[0] if hs else None
                 if h is None:
                     raise NodeError(f"{s.name}: the linked node has an error")
-                if arrays.is_array(h):
+                if arrays.is_array(h) or arrays.is_field(h):
                     if not accepts_array(s.bl_idname):
                         raise NodeError(f"{s.name} takes a single number, not an Array")
                     values[s.identifier] = h
@@ -202,6 +202,8 @@ class _Evaluator:
                 for h in hs:
                     if "value" in h:
                         raise NodeError(f"{s.name} needs an Array, the linked node gives a single number")
+                    if arrays.is_field(h):
+                        raise NodeError(f"{s.name}: {FIELD_NO_DATA}")
             d[s.identifier] = hs if s.is_multi_input else (hs[0] if hs else None)
         return d, values
 
@@ -212,12 +214,19 @@ class _Evaluator:
         for sid in n.required_inputs:
             if not inputs.get(sid):
                 raise NodeError(f"connect {next(s.name for s in n.inputs if s.identifier == sid)}")
-        inputs = n.convert_inputs(n.fill_arrays(inputs))
+        inputs = n.fill_arrays(inputs)
+        values = n.fill_values(values, inputs)
+        fields = [sid for sid, v in values.items() if arrays.is_field(v)]
+        if fields and not n.field_math:
+            name = next((s.name for s in n.inputs if s.identifier == fields[0]), fields[0])
+            raise NodeError(f"{name}: {FIELD_NO_DATA}")
+        inputs = n.convert_inputs(inputs)
         if n.kind == "BAKED":  # an empty set (a filter that kept nothing) can't be baked
             for sid, h in inputs.items():
-                if isinstance(h, dict) and h.get("type") in ("cameras", "views", "points", "frames") and h.get("n") == 0:
+                if isinstance(h, dict) and h.get("type") in ("cameras", "views", "points", "frames", "splats") and h.get("n") == 0:
                     name = next((s.name for s in n.inputs if s.identifier == sid), sid)
-                    raise NodeError(f"{name}: no {'points' if h['type'] == 'points' else 'frames'} (an empty set)")
+                    what = {"points": "points", "splats": "Gaussians"}.get(h["type"], "frames")
+                    raise NodeError(f"{name}: no {what} (an empty set)")
         r.inputs, r.values = inputs, values
         in_hashes = {k: ([h["hash"] for h in v] if isinstance(v, list) else (v["hash"] if v else None))
                      for k, v in inputs.items()}
@@ -232,6 +241,11 @@ class _Evaluator:
         if n.kind != "BAKED":
             if not ready:
                 r.state, r.outputs = "waiting", not_ready
+                return
+            if fields:  # math on a field: a field too, computed once it reaches a node with data
+                r.outputs = {sid: dict(_field_output(n, sid, inputs, values), hash=oh, ready=True)
+                             for sid, oh in out_hashes.items()}
+                r.info, r.state = {}, "ready"
                 return
             key = (n.node_type, r.hash)
             if key in _light_cache:
@@ -276,6 +290,27 @@ class _Evaluator:
             r.state = "missing"
         if not ready and r.state != "failed":
             r.error = "upstream not baked yet (Bake bakes it first)"
+
+
+FIELD_NO_DATA = ("a field has no data here: link it into a Selection (or another node that has Points, Cameras "
+                 "or Frames), or link Points/Cameras to its Random Value for an Array")
+
+
+def _field_output(n, sid: str, inputs: dict, values: dict) -> dict:
+    """Output `sid` of math node `n` as a field: on data, its field inputs are made into Arrays on that data and
+    the node computes as usual. The node is looked up by name when used."""
+    tree_name, node_name = n.id_data.name, n.name
+
+    def fn(data):
+        tree = bpy.data.node_groups.get(tree_name)
+        node = tree.nodes.get(node_name) if tree else None
+        if node is None:
+            raise NodeError(f"{node_name} (part of a field) is gone")
+        vals = {k: (v["fn"](data) if arrays.is_field(v) else v) for k, v in values.items()}
+        outs, _info = node.compute(inputs, vals)
+        return outs[sid]
+
+    return dict(type="field", fn=fn)
 
 
 def hashable(values: dict) -> dict:

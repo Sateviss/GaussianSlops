@@ -33,6 +33,12 @@ def is_array(h) -> bool:
     return isinstance(h, dict) and h.get("type") == "array"
 
 
+def is_field(h) -> bool:
+    """A field: an Array not made yet. `fn(data handle)` makes it on whatever data the consuming node has (a
+    Selection makes it on the Points, Cameras or Frames it filters), like Geometry Nodes fields."""
+    return isinstance(h, dict) and h.get("type") == "field"
+
+
 def dtype_name(a: np.ndarray) -> str:
     if a.ndim == 2:
         return "vector"
@@ -164,13 +170,26 @@ def to_files(h: dict, folder: Path) -> dict:
     return {**{k: v for k, v in h.items() if k != "values"}, "groups": groups, "bake_dir": str(folder)}
 
 
-def random_values(n: int, mode: str, seed: int, lo: float, hi: float, probability: float) -> np.ndarray:
-    """`n` random values from `seed`: floats uniform in [lo, hi), whole numbers in [lo, hi] (both ends included),
-    or true with `probability`. The same seed gives the same values."""
+DISTRIBUTIONS = {"FLOAT": ("UNIFORM", "NORMAL", "EXPONENTIAL", "LOG_NORMAL"), "INT": ("UNIFORM", "POISSON")}
+
+
+def random_values(n: int, mode: str, seed: int, lo: float, hi: float, probability: float,
+                  distribution: str = "UNIFORM", mean: float = 0.0, std_dev: float = 1.0) -> np.ndarray:
+    """`n` random values from `seed`. BOOL: true with `probability`. FLOAT: uniform in [lo, hi), normal (mean,
+    std_dev), exponential (mean), log-normal (its median = mean, std_dev = spread of the log). INT: uniform in
+    [lo, hi] (both ends included) or Poisson (mean). The same seed gives the same values."""
     rng = np.random.default_rng(int(seed))
     if mode == "BOOL":
         return rng.random(n) < probability
     if mode == "INT":
+        if distribution == "POISSON":
+            return rng.poisson(max(mean, 0.0), n).astype(np.int64)
         a, b = int(np.floor(min(lo, hi))), int(np.floor(max(lo, hi)))
         return rng.integers(a, b + 1, n)
+    if distribution == "NORMAL":
+        return rng.normal(mean, max(std_dev, 0.0), n)
+    if distribution == "EXPONENTIAL":
+        return rng.exponential(max(mean, 0.0), n)
+    if distribution == "LOG_NORMAL":
+        return np.exp(rng.normal(np.log(max(mean, 1e-300)), max(std_dev, 0.0), n))
     return lo + (hi - lo) * rng.random(n)

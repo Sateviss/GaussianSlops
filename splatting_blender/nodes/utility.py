@@ -7,7 +7,8 @@ nodes bakes exactly like typing the same number.
 
 The math nodes also work per element on Arrays (diamond sockets, like Geometry Nodes fields): with an Array
 linked to any input the output is an Array on the same data, numbers broadcast over it, and two Arrays must
-belong to the same data (core/arrays.py).
+belong to the same data (core/arrays.py). With a field linked (Random Value with no data), the output is a field
+too: the node computes once the field reaches a node with data (engine._field_output).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from .base import SplattingNode, on_change
 
 class UtilityNode(SplattingNode):
     kind = "LAZY"
+    field_math = True
     bl_width_default = 160
     out_kind = "float"
 
@@ -36,6 +38,8 @@ class UtilityNode(SplattingNode):
         if out and "value" in out:
             v = out["value"]
             layout.label(text=f"= {v:.6g}" if isinstance(v, float) else f"= {v}")
+        elif out and arrays.is_field(out):
+            layout.label(text="= field: made on the data where it's used")
         elif out and arrays.is_array(out) and out.get("ready"):
             n = sum(g["n"] for g in out["groups"])
             layout.label(text=f"= Array, {n} values in {len(out['groups'])} group{'s' if len(out['groups']) != 1 else ''}")

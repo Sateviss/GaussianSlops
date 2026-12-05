@@ -45,3 +45,16 @@ def test_read_dots_matches_read(tmp_path):
     np.testing.assert_allclose(dots["position"], full["position"])
     np.testing.assert_allclose(dots["opacity"], full["opacity"])
     np.testing.assert_allclose(dots["rgb"], np.clip(0.5 + splat_files.SH_C0 * full["sh0"], 0, 1), rtol=1e-6)
+
+
+def test_neighbour_distances_on_a_grid():
+    """Worker's KD-tree measure: on a unit grid the 6 nearest neighbours of an inner point are 1 away."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "splatting_worker"))
+    from splatting_worker.nodes.points import neighbour_distances
+
+    g = np.stack(np.meshgrid(*[np.arange(5.0)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    d = neighbour_distances(g, 6, chunk=17)
+    inner = (g > 0).all(1) & (g < 4).all(1)
+    assert np.allclose(d[inner], 1.0) and (d[~inner] >= 1.0).all()
+    lone = np.vstack([g, [[50.0, 50.0, 50.0]]])
+    assert neighbour_distances(lone, 6)[-1] > 40

@@ -103,7 +103,8 @@ Planned: Planes (mirrors), Shapes (cut-outs), Masks, Neighbours, Scene (BLENDER_
 
 B = baked in a worker (Bake button, result kept on disk); L = light (computed in Blender, cached); Z = lazy (no
 computation, only the handle changes). Array inputs that go with data (Selection, Held Out) also take a single value,
-e.g. a Boolean: it applies to every element of that data.
+e.g. a Boolean: it applies to every element of that data, and a field: Random Value with no data linked, alone or
+through Math/Compare, is drawn for that data's elements (like Geometry Nodes fields).
 
 **Input & Frames**
 | Node | | In → Out | What it does |
@@ -161,6 +162,9 @@ e.g. a Boolean: it applies to every element of that data.
 | Node | | In → Out | What it does |
 |---|---|---|---|
 | Train Splats | B | Views + Points → Splats | gsplat (MCMC, SelectiveAdam) at the Views' size; held-out PSNR on the frames the optional Held Out selection marks (e.g. Index → Modulo 8 → Compare = 0), preview image; Update Every N steps shows the splats in the Viewer while training. |
+| Splat Attributes | L | Splats → Array ×4 | Opacity, Size (largest σ, scene units), Flatness (smallest ÷ largest σ) and Colour (vector) of each Gaussian, for Compare → Filter Splats. |
+| Neighbour Distance | B | Splats or Points → Array | Mean distance to the K nearest neighbours (KD-tree in a worker): large = isolated floaters. Notebook 03's cut-off = Array Statistic mean + 2 × std. |
+| Filter Splats | L | Splats (+ Selection) → Splats | Keeps the Gaussians the Selection marks true (a mask over the same file, instant); the Viewer and Environment from Splats use only those. Unlinked: all. |
 | Environment from Splats | B | Splats + an Empty → Environment | A 360° HDR of the splats seen from the Empty (gsplat cube → equirectangular), as lighting for meshes placed in the scene; Use as World puts it in the World. |
 
 **Values, Math, Vector**: Value, Integer, Boolean · Math, Clamp, Map Range, Compare, Boolean Math, Switch, Float to
@@ -170,9 +174,9 @@ Vector Math. All work on single numbers or per element on Arrays.
 **Utility**
 | Node | | In → Out | What it does |
 |---|---|---|---|
-| Index | L | Data (Points, Cameras, Views, Frames or Video Frames) → Array ×2 | Index (0, 1, 2, … over all) and Capture Index (restarting at 0 in each capture) per point or frame, for Math/Compare selections such as every N-th frame. |
+| Index | L | Data (Points, Splats, Cameras, Views, Frames or Video Frames) → Array ×2 | Index (0, 1, 2, … over all) and Capture Index (restarting at 0 in each capture) per point or frame, for Math/Compare selections such as every N-th frame. |
 | Capture Selection | L | Data (Cameras, Views, Frames or Video Frames) → Array | Yes for the frames of the captures ticked in its dropdown (none ticked: all). On Video Frames it limits Pick Frames to those captures. |
-| Random Value | L | Points or Cameras → Array | A random value per point or frame from a seed: Boolean with a Probability (a Selection: Filter Points keeps a random share), Float in Min–Max, Integer Min–Max. Values are drawn over the whole points file, so each point keeps its value through earlier filters. |
+| Random Value | L | (Points or Cameras) → Array or field | A random value per element from a seed: Boolean with a Probability (a Selection: Filter Points keeps a random share), Float (Uniform Min–Max, Normal, Exponential, Log-Normal), Integer (Uniform Min–Max, Poisson). With nothing linked it is a field, made on the data of the node it reaches. On Points the values are drawn over the whole points file, so each point keeps its value through earlier filters. |
 | Join | L / B | Frames…, Cameras… or Points… → the same type (Points: + Source Array) | Type picks what it joins, like Geometry Nodes' Join Geometry. Frames: captures into one link, each capture its own camera (instant). Cameras: the frames any input keeps, one model (e.g. Filter Cameras of the photos + Filter Cameras of every 3rd video frame; instant). Points: one points file, kept points only, each input's coordinate frame applied, attributes kept where present, Source = which input each point came from (baked). Saved Combine Frames / Merge Points nodes become Joins. |
 
 Viewer: images and plots in the Image Editor; Cameras and Views as frustums (Look Through Camera puts
