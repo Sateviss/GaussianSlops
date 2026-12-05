@@ -375,16 +375,18 @@ class _Evaluator:
                 kind = link_type_of(s.bl_idname)
                 if not links:
                     values[s.identifier] = convert_value(s.default_value, kind)
+                    n.check_param(s.identifier, values[s.identifier])
                     continue
                 h = hs[0] if hs else None
                 if h is None:
                     raise NodeError(f"{s.name}: the linked node has an error")
                 if arrays.is_array(h) or arrays.is_field(h):
-                    if not accepts_array(s.bl_idname):
+                    if not accepts_array(s):
                         raise NodeError(f"{s.name} takes a single number, not an Array")
                     values[s.identifier] = h
                 elif "value" in h:
                     values[s.identifier] = convert_value(h["value"], kind)
+                    n.check_param(s.identifier, values[s.identifier])
                 elif not h.get("ready", True):
                     values[s.identifier] = h  # an Array that isn't computed yet: wait for it
                 else:
@@ -474,7 +476,7 @@ class _Evaluator:
         ready = all(h.get("ready") for h in flat)
         out_hashes = {s.identifier: n.output_hash(r.hash, s.identifier) for s in n.outputs}
         outs_by_id = {s.identifier: s for s in n.outputs}  # by identifier: a key lookup skips hidden sockets
-        not_ready = {sid: dict(type=outs_by_id[sid].link_type, hash=oh, ready=False) for sid, oh in out_hashes.items()}
+        not_ready = {sid: dict(type=link_type_of(outs_by_id[sid].bl_idname), hash=oh, ready=False) for sid, oh in out_hashes.items()}
 
         if n.kind != "BAKED":
             if not ready:

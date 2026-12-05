@@ -17,14 +17,14 @@ from ..core.sfm import (auto_upright, camera_jumps, capture_groups, format_range
                         parse_ranges, scene_size, tag_frame)
 from .. import engine
 from ..engine import NodeError
-from ..sockets import value_socket
+from ..sockets import legacy_socket
 from .base import SplattingNode, on_change
 from .points import camera_arrays, keep_mask, points_file
 
 # Sockets of removed parameters stay registered, so trees saved with them load with readable values that
 # sync_sockets migrates (an unregistered socket class loads as NodeSocketUndefined, its value gone).
 for _kind, _owner in (("int", "select_cameras_every"), ("int", "select_cameras_offset"), ("float", "scale_size_mm")):
-    value_socket(_kind, owner=_owner)
+    legacy_socket(_kind, owner=_owner)
 
 
 def load_cameras(h: dict) -> dict:

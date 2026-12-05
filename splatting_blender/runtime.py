@@ -79,13 +79,12 @@ def on_load_post(*_args):
 
 def sync_sockets():
     """Bring saved nodes' socket names and tooltips up to date with the add-on."""
-    from .sockets import interface_type, interface_types
+    from .sockets import interface_type, valid_interface_type
 
-    valid = interface_types()
     for tree in engine.splatting_trees():  # group interfaces: only the types the socket type menu offers
         for item in tree.interface.items_tree:
             # bl_socket_idname: socket_type reads "" for a type the menu doesn't offer
-            if item.item_type == "SOCKET" and item.bl_socket_idname not in valid:
+            if item.item_type == "SOCKET" and not valid_interface_type(item.bl_socket_idname):
                 item.socket_type = interface_type(item.bl_socket_idname)
     for tree in engine.splatting_trees():
         for n in list(tree.nodes):  # a copy: replaced node types (Join) swap nodes while this runs

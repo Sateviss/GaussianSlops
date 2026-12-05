@@ -11,11 +11,16 @@ import bpy
 from mathutils import Vector
 
 from .. import engine
-from ..sockets import interface_type, shape_for
+from ..sockets import apply_shape, get_value, interface_type, retype, set_value
 from .base import SplattingNode, state_color  # noqa: F401 - state_color: the timer colours groups too
 
 IO = ("NodeGroupInput", "NodeGroupOutput")
 TAG = "_splatting_tag"
+
+
+def _want(item) -> tuple:
+    """(identifier, socket type, name, tooltip, default value) of an interface socket."""
+    return item.identifier, item.bl_socket_idname, item.name, item.description, get_value(item)
 
 
 def interface_sockets(tree, in_out: str) -> list:
@@ -49,8 +54,7 @@ class SplattingGroupNode(SplattingNode, bpy.types.NodeCustomGroup):
         t = engine.group_tree(self)
         if t is None:
             return [], []
-        return ([(i.identifier, i.socket_type, i.name, i.description) for i in interface_sockets(t, "INPUT")],
-                [(i.identifier, i.socket_type, i.name, i.description) for i in interface_sockets(t, "OUTPUT")])
+        return ([_want(i) for i in interface_sockets(t, "INPUT")], [_want(i) for i in interface_sockets(t, "OUTPUT")])
 
     def sockets_match(self) -> bool:
         wi, wo = self.want()
@@ -60,28 +64,18 @@ class SplattingGroupNode(SplattingNode, bpy.types.NodeCustomGroup):
     def sync_sockets(self):
         """The group's inputs and outputs from its tree's interface (links kept where the socket stays)."""
         wi, wo = self.want()
-        tree = self.id_data
         for socks, want in ((self.inputs, wi), (self.outputs, wo)):
-            keep = {(w[0], w[1]) for w in want}
-            retyped = {}  # identifier → (links' far ends, value): a socket whose type changed keeps both
-            for s in [s for s in socks if (s.identifier, s.bl_idname) not in keep]:
-                ends = [l.to_socket if s.is_output else l.from_socket for l in s.links]
-                v = getattr(s, "default_value", None)
-                retyped[s.identifier] = (ends, tuple(v) if hasattr(v, "__len__") else v)  # a copy: s goes now
+            idents = {w[0] for w in want}
+            for s in [s for s in socks if s.identifier not in idents]:
                 socks.remove(s)
-            for k, (ident, idn, name, tip) in enumerate(want):
+            for k, (ident, idn, name, tip, default) in enumerate(want):
                 s = next((x for x in socks if x.identifier == ident), None)
                 if s is None:
                     s = socks.new(idn, name, identifier=ident)
-                    s.display_shape = shape_for(idn)
-                    ends, value = retyped.get(ident, ((), None))
-                    for e in ends:
-                        tree.links.new(s, e) if s.is_output else tree.links.new(e, s)
-                    if value is not None and hasattr(s, "default_value"):
-                        try:
-                            s.default_value = value
-                        except (TypeError, ValueError):
-                            pass
+                    set_value(s, default)
+                elif s.bl_idname != idn:  # the input's type changed: links and value stay
+                    s = retype(socks, s, idn)
+                apply_shape(s)
                 i = list(socks).index(s)
                 if i != k:
                     socks.move(i, k)
@@ -89,6 +83,10 @@ class SplattingGroupNode(SplattingNode, bpy.types.NodeCustomGroup):
                     s.name = name
                 if s.description != tip:
                     s.description = tip
+
+    def takes_array(self, sock) -> bool:
+        """A group's value inputs pass Arrays through to the nodes inside, which check them."""
+        return True
 
     def draw_label(self):
         t = engine.group_tree(self)
@@ -255,6 +253,7 @@ class SPLATTING_OT_group_make(_GroupOp, bpy.types.Operator):
             if b:  # outside → inside: one group input per outside output socket
                 if key not in ins:
                     item = group.interface.new_socket(ts.name, in_out="INPUT", socket_type=_iface_type(ts))
+                    _copy_param(item, ts)
                     ins[key] = (fs, item.identifier)
                 group.links.new(_by_id(gi.outputs, ins[key][1]), _by_id(copies[link.to_node].inputs, ts.identifier))
             else:  # inside → outside: one group output per inside output socket
@@ -284,6 +283,16 @@ class SPLATTING_OT_group_make(_GroupOp, bpy.types.Operator):
 def _iface_type(sock) -> str:
     """Socket type for a group interface item (sockets.interface_type)."""
     return interface_type(sock.bl_idname)
+
+
+def _copy_param(item, sock) -> None:
+    """A group input made for a node parameter gets its value, range and tooltip (as Blender's own grouping does)."""
+    set_value(item, get_value(sock))
+    item.description = sock.description
+    opts = sock.node.param_opts(sock.identifier) if hasattr(sock.node, "param_opts") else {}
+    for key, attr in (("min", "min_value"), ("max", "max_value")):
+        if key in opts and hasattr(item, attr):
+            setattr(item, attr, opts[key])
 
 
 def _by_id(socks, identifier):

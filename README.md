@@ -99,7 +99,7 @@ the handle, so they are instant.
 | **Volume** | Voxels on a regular grid (Fuse Depth): one row per active voxel (`ijk` index, view count, colour, mean position) and the voxel size, in the Views' coordinates. Shown as a Volume object (`volume.vdb`, grids density, views, color). |
 | **Splats** | Trained Gaussians: `splats.ply` (standard 3DGS PLY, which the Viewer reads too) and the checkpoint. |
 | **Array** | One number (or vector) per element of a domain: per frame of Video Frames or Cameras, per point of Points; grouped per capture. Measures (sharpness, reprojection error, distance, …) feed Math / Compare into a **Selection** (a boolean Array). |
-| **Value**, **Integer**, **Boolean**, **Vector** | Plain numbers between nodes, like Geometry Nodes' value sockets. Diamond sockets also take an Array and work per element. |
+| **Float**, **Integer**, **Boolean**, **Vector**, **Color** | Plain numbers between nodes: Blender's own value sockets. A parameter's min/max is checked when the node runs. Diamond sockets also take an Array and work per element. |
 | **Any** | The Viewer's input: shows whatever is linked. |
 
 Planned: Planes (mirrors), Shapes (cut-outs), Masks, Neighbours, Scene (BLENDER_PLAN.md §5).

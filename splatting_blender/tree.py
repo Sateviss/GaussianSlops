@@ -3,7 +3,7 @@
 import bpy
 
 from . import engine
-from .sockets import compatible, interface_type, interface_types
+from .sockets import compatible, valid_interface_type
 
 
 class SplattingTree(bpy.types.NodeTree):
@@ -15,8 +15,8 @@ class SplattingTree(bpy.types.NodeTree):
 
     @classmethod
     def valid_socket_type(cls, idname):
-        """The group interface's socket type menu: our link types only (sockets.interface_types)."""
-        return idname in interface_types()
+        """The group interface's socket type menu: our link types and Blender's value types."""
+        return valid_interface_type(idname)
 
     def interface_update(self, context):
         """The group's inputs/outputs changed (N panel, Group tab): every group node using it follows."""
@@ -36,7 +36,7 @@ class SplattingTree(bpy.types.NodeTree):
 
         groups.sync_all()  # group nodes follow their trees' interfaces
         for link in self.links:
-            ok = compatible(link.from_socket.bl_idname, link.to_socket.bl_idname)
+            ok = compatible(link.from_socket, link.to_socket)
             if link.from_node.bl_idname == "NodeReroute" or link.to_node.bl_idname == "NodeReroute":
                 ok = True
             if "NodeSocketVirtual" in (link.from_socket.bl_idname, link.to_socket.bl_idname):

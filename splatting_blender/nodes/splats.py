@@ -11,10 +11,10 @@ import bpy
 
 from ..core import splats as splat_files
 from ..engine import NodeError
-from ..sockets import value_socket
+from ..sockets import legacy_socket
 from .base import SplattingNode, fold, on_change
 
-value_socket("int", owner="train_splats_test_every")  # removed parameter: registered so saved values migrate
+legacy_socket("int", owner="train_splats_test_every")  # removed parameter: registered so saved values migrate
 
 _THREADS = dict(name="Threads", default=0, min=0, max=256,
                 description="0 = the preferences' default (automatic). Never changes the result")

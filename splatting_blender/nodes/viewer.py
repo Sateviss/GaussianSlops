@@ -24,7 +24,7 @@ from .. import engine
 from .. import prefs as P
 from .. import scene3d
 from ..core import arrays
-from ..sockets import idname, shape_for
+from ..sockets import apply_shape, idname
 from .base import SplattingNode
 
 IMAGE_NAME = "Splatting Viewer"
@@ -526,7 +526,7 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
             froms = [l.from_socket for l in old.links]
             self.inputs.remove(old)
             new = self.inputs.new(idname("any"), "Data", identifier="data", use_multi_input=True)
-            new.display_shape = shape_for(new.bl_idname)
+            apply_shape(new)
             for f in froms:
                 self.id_data.links.new(f, new)
         super().sync_sockets()

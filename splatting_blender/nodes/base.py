@@ -10,7 +10,7 @@ import bpy
 from .. import engine, thumbnails
 from .. import prefs as P
 from ..core.hashing import output_hash
-from ..sockets import idname, shape_for, value_socket
+from ..sockets import apply_shape, idname, retype, set_value, value_socket
 
 STATE_ICON = dict(none="DOT", error="ERROR", waiting="TIME", ready="CHECKMARK", missing="RADIOBUT_OFF",
                   stale="FILE_REFRESH", queued="SORTTIME", running="PLAY", baked="CHECKMARK", failed="CANCEL",
@@ -128,11 +128,10 @@ class SplattingNode:
         for ident, label, link_type, multi in self.inputs_def:
             self.inputs.new(idname(link_type), label, identifier=ident, use_multi_input=multi)
         for ident, idn in self.param_idnames():
-            self.inputs.new(idn, dict((p[0], p[1]) for p in self.params_def)[ident], identifier=ident)
+            s = self.inputs.new(idn, dict((p[0], p[1]) for p in self.params_def)[ident], identifier=ident)
+            set_value(s, self.param_opts(ident).get("default"))
         for ident, label, link_type, *array in self.outputs_def:
             self.outputs.new(self.output_idname(link_type, array), label, identifier=ident)
-        for s in [*self.inputs, *self.outputs]:
-            s.display_shape = shape_for(s.bl_idname)
         self.sync_sockets()
         # Nodes that output images show the first one on the node (Blender's own preview flag).
         self.show_preview = any(o[2] in thumbnails.IMAGE_TYPES for o in self.outputs_def)
@@ -140,13 +139,35 @@ class SplattingNode:
 
     @classmethod
     def param_idnames(cls) -> list[tuple[str, str]]:
-        """(identifier, socket idname) of every parameter: one socket class per node type + parameter."""
-        return [(ident, value_socket(kind, owner=f"{cls.node_type}_{ident}", **opts))
-                for ident, _label, kind, opts in cls.params_def]
+        """(identifier, socket idname) of every parameter: Blender's value socket for its kind and subtype."""
+        return [(ident, value_socket(kind, **opts)) for ident, _label, kind, opts in cls.params_def]
+
+    @classmethod
+    def param_opts(cls, ident: str) -> dict:
+        return next((p[3] for p in cls.params_def if p[0] == ident), {})
 
     @staticmethod
     def output_idname(link_type, array) -> str:
-        return value_socket(link_type, array=True) if array and array[0] else idname(link_type)
+        return idname(link_type)
+
+    def takes_array(self, sock) -> bool:
+        """Whether a value socket also takes (input) or may carry (output) an Array, per the class definition."""
+        if sock.is_output:
+            return any(o[0] == sock.identifier and o[3:] and o[3] for o in self.outputs_def)
+        return bool(self.param_opts(sock.identifier).get("array")) or sock.identifier in self.array_inputs
+
+    def check_param(self, ident: str, value) -> None:
+        """A parameter's single value against its min/max (Blender's sockets carry no per-parameter range)."""
+        opts = self.param_opts(ident)
+        lo, hi = opts.get("min"), opts.get("max")
+        name = next((p[1] for p in self.params_def if p[0] == ident), ident)
+        for v in (value if isinstance(value, (list, tuple)) else [value]):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            if lo is not None and v < lo:
+                raise engine.NodeError(f"{name} must be at least {lo:g}")
+            if hi is not None and v > hi:
+                raise engine.NodeError(f"{name} must be at most {hi:g}")
 
     def outdated(self) -> bool:
         """True when the node's sockets aren't the ones its class defines (saved by an older add-on version)."""
@@ -161,8 +182,7 @@ class SplattingNode:
         have = {s.identifier for s in self.outputs}
         for k, (ident, label, link_type, *array) in enumerate(self.outputs_def):
             if ident not in have:
-                s = self.outputs.new(self.output_idname(link_type, array), label, identifier=ident)
-                s.display_shape = shape_for(s.bl_idname)
+                self.outputs.new(self.output_idname(link_type, array), label, identifier=ident)
                 self.outputs.move(len(self.outputs) - 1, k)
 
     def add_missing_inputs(self):
@@ -174,7 +194,7 @@ class SplattingNode:
         for k, (ident, label, idn, multi) in enumerate(want):
             if ident not in have:
                 s = self.inputs.new(idn, label, identifier=ident, use_multi_input=multi)
-                s.display_shape = shape_for(s.bl_idname)
+                set_value(s, self.param_opts(ident).get("default"))
                 self.inputs.move(len(self.inputs) - 1, k)
 
     def remove_obsolete_sockets(self):
@@ -191,6 +211,7 @@ class SplattingNode:
         self.remove_obsolete_sockets()
         self.add_missing_inputs()
         self.add_missing_outputs()
+        self.retype_sockets()
         want_in = {i[0]: (i[1], self.input_tips.get(i[0], "")) for i in self.inputs_def}
         want_in.update({p[0]: (p[1], p[3].get("description", "")) for p in self.params_def})
         want_out = {o[0]: (o[1], self.output_tips.get(o[0], "")) for o in self.outputs_def}
@@ -201,6 +222,18 @@ class SplattingNode:
                     s.name = name
                 if s.description != tip:
                     s.description = tip
+
+    def retype_sockets(self):
+        """Sockets whose type differs from the class definition (saved with the add-on's own value sockets, or a
+        changed link type) are replaced in place, links and values kept; every socket gets its shape."""
+        want = dict([(i[0], idname(i[2])) for i in self.inputs_def] + self.param_idnames())
+        want_out = {o[0]: self.output_idname(o[2], o[3:]) for o in self.outputs_def}
+        for socks, w in ((self.inputs, want), (self.outputs, want_out)):
+            for s in list(socks):
+                if s.identifier in w and s.bl_idname != w[s.identifier]:
+                    retype(socks, s, w[s.identifier])
+            for s in socks:
+                apply_shape(s)
 
     def free(self):
         engine.touch()

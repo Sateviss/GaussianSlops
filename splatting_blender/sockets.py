@@ -30,22 +30,24 @@ LINK_TYPES = {
     "any": ("Any", "Any", (0.60, 0.60, 0.60, 1.0)),
 }
 
-
-# Value links (shader-editor style): a handle {"type": "float", "value": 5.0}. Unlinked value sockets show
-# their own default_value on the node; float/int/bool convert into each other implicitly and into a vector
-# (x = y = z), never back. A value socket made with `array=True` (diamond, like a Geometry Nodes field) also
-# takes an Array and then works per element. A vector is three numbers ([x, y, z]; a colour is r, g, b).
-VALUE_TYPES = {
-    "float": ("Float", "Value", (0.63, 0.63, 0.63, 1.0)),
-    "int": ("Int", "Integer", (0.35, 0.55, 0.36, 1.0)),
-    "bool": ("Bool", "Boolean", (0.80, 0.65, 0.84, 1.0)),
-    "vector": ("Vector", "Vector", (0.39, 0.39, 0.78, 1.0)),
-}
+# Value links (shader-editor style): a handle {"type": "float", "value": 5.0}, carried by Blender's own Float,
+# Integer, Boolean and Vector/Color sockets. Unlinked ones show their default_value on the node; float/int/bool
+# convert into each other implicitly and into a vector (x = y = z), never back. A value socket that also takes an
+# Array (works per element, like a Geometry Nodes field) is drawn as a diamond with a dot (accepts_array). A
+# vector is three numbers ([x, y, z]; a colour is r, g, b).
+VALUE_TYPES = ("float", "int", "bool", "vector")
 NUMBER_TYPES = ("float", "int", "bool")
-LINK_TYPES.update(VALUE_TYPES)
+BUILTIN = {"float": "NodeSocketFloat", "int": "NodeSocketInt", "bool": "NodeSocketBool",
+           "vector": "NodeSocketVector"}
+# Blender's socket variants for a parameter's subtype/unit (they bring the unit display, and Factor/Percentage a
+# slider); a parameter's own min/max is checked when the node runs (SplattingNode.check_param).
+_VARIANTS = {"FACTOR": "Factor", "PERCENTAGE": "Percentage", "DISTANCE": "Distance", "LENGTH": "Distance",
+             "PIXEL": "Pixel", "TIME_ABSOLUTE": "TimeAbsolute", "TIME": "Time", "ANGLE": "Angle"}
 
 
 def idname(link_type: str) -> str:
+    if link_type in BUILTIN:
+        return BUILTIN[link_type]
     return "SplattingSocket" + LINK_TYPES[link_type][0]
 
 
@@ -54,30 +56,56 @@ IDNAME_TO_TYPE = {idname(t): t for t in LINK_TYPES}
 # Extra links allowed besides same-type ones: (from type, to type).
 CONVERSIONS = {(a, b) for a in NUMBER_TYPES for b in (*NUMBER_TYPES, "vector")}
 
+# The add-on's own value sockets before it used Blender's: "SplattingSocketFloat[_<node type>_<parameter>]" etc.
+_LEGACY = {"SplattingSocketFloat": "float", "SplattingSocketInt": "int", "SplattingSocketBool": "bool",
+           "SplattingSocketVector": "vector"}
+
 
 def link_type_of(socket_idname: str) -> str | None:
     t = IDNAME_TO_TYPE.get(socket_idname)
-    if t is None and "_" in socket_idname:  # value socket variant with its own range, see value_socket()
-        t = IDNAME_TO_TYPE.get(socket_idname.split("_", 1)[0])
-    return t
+    if t is not None:
+        return t
+    if socket_idname.startswith("NodeSocket"):  # Blender's value sockets and their subtype variants
+        if socket_idname.startswith(("NodeSocketVector", "NodeSocketColor")):
+            return "vector"
+        for kind in NUMBER_TYPES:
+            if socket_idname.startswith(BUILTIN[kind]):
+                return kind
+        return None
+    return _LEGACY.get(socket_idname.split("_", 1)[0])
 
 
-def accepts_array(socket_idname: str) -> bool:
-    cls = VALUE_CLASSES.get(socket_idname)
-    return bool(cls and cls.accepts_array)
+def value_socket(kind: str, **opts) -> str:
+    """Blender's socket type for a value parameter with these property options (subtype, unit)."""
+    if kind == "vector":
+        return "NodeSocketColor" if opts.get("subtype") == "COLOR" else BUILTIN[kind]
+    variant = _VARIANTS.get(opts.get("subtype") or opts.get("unit") or "")
+    name = BUILTIN[kind] + (variant or "")
+    return name if variant and hasattr(bpy.types, name) else BUILTIN[kind]
 
 
-def compatible(from_idname: str, to_idname: str) -> bool:
+def is_legacy(socket_idname: str) -> bool:
+    return socket_idname.split("_", 1)[0] in _LEGACY
+
+
+def accepts_array(sock) -> bool:
+    """Whether a value socket also takes an Array: as its node defines it (SplattingNode.takes_array); group nodes,
+    Group Input/Output and reroutes pass whatever comes, so theirs do."""
+    fn = getattr(sock.node, "takes_array", None)
+    return fn(sock) if fn is not None else True
+
+
+def compatible(from_sock, to_sock) -> bool:
     """Static check (drawn red when False). A per-element value output may carry a single number or an Array,
     so it is allowed into Array inputs too; the evaluation reports a mismatch on the node."""
-    a, b = link_type_of(from_idname), link_type_of(to_idname)
+    a, b = link_type_of(from_sock.bl_idname), link_type_of(to_sock.bl_idname)
     if a is None or b is None:
         return False
     if a == b or b == "any" or (a, b) in CONVERSIONS:
         return True
     if a == "array" and b in VALUE_TYPES:
-        return accepts_array(to_idname)
-    return b == "array" and a in VALUE_TYPES and accepts_array(from_idname)
+        return accepts_array(to_sock)
+    return b == "array" and a in VALUE_TYPES and accepts_array(from_sock)
 
 
 def convert_value(v, kind: str):
@@ -94,91 +122,79 @@ def convert_value(v, kind: str):
     return float(v)
 
 
-def shape_for(socket_idname: str) -> str:
+def set_value(sock, v) -> None:
+    """A socket's (or group interface socket's) default_value from a plain value (a colour gets alpha 1)."""
+    if v is None or not hasattr(sock, "default_value"):
+        return
+    kind = link_type_of(getattr(sock, "bl_socket_idname", sock.bl_idname))
+    if kind is None:
+        return
+    try:
+        v = convert_value(v, kind)
+        if kind == "vector" and len(sock.default_value) == 4:
+            v = [*v, 1.0]
+        sock.default_value = v
+    except (TypeError, ValueError):
+        pass
+
+
+def get_value(sock):
+    """A socket's default_value as a plain value (None without one)."""
+    v = getattr(sock, "default_value", None)
+    return tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v
+
+
+def apply_shape(sock) -> None:
     """Diamond = an Array, diamond with a dot = a number or an Array (as Geometry Nodes draws fields)."""
-    if link_type_of(socket_idname) == "array":
-        return "DIAMOND"
-    return "DIAMOND_DOT" if accepts_array(socket_idname) else "CIRCLE"
+    t = link_type_of(sock.bl_idname)
+    shape = "DIAMOND" if t == "array" else "DIAMOND_DOT" if t in VALUE_TYPES and accepts_array(sock) else "CIRCLE"
+    if sock.display_shape != shape:
+        sock.display_shape = shape
+
+
+def retype(socks, sock, socket_idname: str):
+    """Replace a socket by one of another type in its place, keeping its links, name, tooltip and value."""
+    tree = sock.id_data
+    ident, name, tip, out = sock.identifier, sock.name, sock.description, sock.is_output
+    multi = sock.is_multi_input
+    ends = [l.to_socket if out else l.from_socket for l in sock.links]
+    value, k = get_value(sock), list(socks).index(sock)
+    socks.remove(sock)
+    new = (socks.new(socket_idname, name, identifier=ident) if out
+           else socks.new(socket_idname, name, identifier=ident, use_multi_input=multi))
+    new.description = tip
+    socks.move(len(socks) - 1, k)
+    set_value(new, value)
+    for e in ends:
+        if new.is_output:
+            tree.links.new(new, e)
+        else:
+            tree.links.new(e, new)
+    apply_shape(new)
+    return new
+
+
+def interface_type(socket_idname: str) -> str:
+    """Socket type for a group's input/output: Blender's type for a value, ours for data, else Any."""
+    t = link_type_of(socket_idname)
+    if t is None:
+        return idname("any")
+    if t in VALUE_TYPES:
+        return socket_idname if socket_idname.startswith("NodeSocket") else idname(t)
+    return idname(t)
+
+
+def valid_interface_type(socket_idname: str) -> bool:
+    """What a group interface may hold (the tree's socket type menu): our link types and Blender's value types
+    (Float, Integer, Boolean, Vector, Color and their subtypes)."""
+    return socket_idname in IDNAME_TO_TYPE or (socket_idname.startswith("NodeSocket")
+                                                 and link_type_of(socket_idname) in VALUE_TYPES)
 
 
 def _touch(self, context):
     from . import engine
 
     engine.touch()
-
-
-def _value_prop(kind: str, opts: dict):
-    o = dict(opts)
-    o.setdefault("name", "Value")
-    o["update"] = _touch
-    if kind == "float":
-        return bpy.props.FloatProperty(**o)
-    if kind == "int":
-        return bpy.props.IntProperty(**o)
-    if kind == "vector":
-        return bpy.props.FloatVectorProperty(size=3, **o)
-    return bpy.props.BoolProperty(**o)
-
-
-def _make_value_socket(kind: str, name: str, opts: dict, array: bool = False):
-    suffix, label, colour = VALUE_TYPES[kind]
-
-    def draw(self, context, layout, node, text):
-        if self.is_output or self.is_linked:
-            layout.label(text=text or label)
-        elif kind == "vector" and opts.get("subtype") != "COLOR":
-            col = layout.column(align=True)
-            col.label(text=text or label)
-            col.prop(self, "default_value", text="")
-        else:
-            layout.prop(self, "default_value", text=text or label, slider=kind != "bool" and "min" in opts and "max" in opts)
-
-    @classmethod
-    def draw_color_simple(cls):
-        return colour
-
-    return type(name, (bpy.types.NodeSocket,), {
-        # The Array-taking variant has its own name in the group interface's socket type menu.
-        "bl_idname": name, "bl_label": f"{label} or Array" if array and not opts else label, "link_type": kind, "accepts_array": array, "draw": draw,
-        "draw_color_simple": draw_color_simple,
-        "__annotations__": {"default_value": _value_prop(kind, opts)},
-    })
-
-
-VALUE_CLASSES: dict[str, type] = {}
-
-
-def value_socket(kind: str, array: bool = False, owner: str = "", **opts) -> str:
-    """idname of a value socket with these property options (default, min, max, soft_min/max, subtype, unit,
-    precision, step, description). Each parameter (`owner` = "<node type>_<parameter>") is its own registered
-    class, so it gets its own slider range, as shader nodes do. The name depends only on the owner, so changing
-    a range or tooltip keeps the sockets of saved trees. `array=True`: the socket also takes Arrays."""
-    name = idname(kind) + (f"_{owner}" if owner else "_array" if array else "")
-    if name not in VALUE_CLASSES:
-        VALUE_CLASSES[name] = _make_value_socket(kind, name, opts, array)
-    return name
-
-
-for _k in VALUE_TYPES:
-    value_socket(_k)
-    value_socket(_k, array=True)
-
-
-def interface_type(socket_idname: str) -> str:
-    """Socket type for a group's input/output: the plain type, or the Array-taking variant of a value type (a
-    parameter's own range stays on its node). Anything else becomes Any."""
-    t = link_type_of(socket_idname)
-    if t is None:
-        return idname("any")
-    if t in VALUE_TYPES:
-        return value_socket(t, array=accepts_array(socket_idname))
-    return idname(t)
-
-
-def interface_types() -> set[str]:
-    """What a group interface may hold (the tree's socket type menu): every link type and the Array-taking value
-    variants, not each parameter's own value socket, nor Blender's built-in sockets."""
-    return {idname(t) for t in LINK_TYPES} | {value_socket(k, array=True) for k in VALUE_TYPES}
 
 
 def _make_socket(link_type: str):
@@ -201,7 +217,32 @@ def _make_socket(link_type: str):
 
 CLASSES = [_make_socket(t) for t in LINK_TYPES if t not in VALUE_TYPES]
 
+# Legacy value sockets stay registered (hidden from the menu by the tree), so saved trees load with readable
+# values that the nodes' sync_sockets moves onto Blender's sockets; an unregistered class loads as
+# NodeSocketUndefined, its value gone.
+LEGACY_CLASSES: dict[str, type] = {}
+
+
+def legacy_socket(kind: str, owner: str = "", array: bool = False) -> None:
+    name = "SplattingSocket" + {"float": "Float", "int": "Int", "bool": "Bool", "vector": "Vector"}[kind] + (
+        f"_{owner}" if owner else "_array" if array else "")
+    if name in LEGACY_CLASSES:
+        return
+    prop = {"float": bpy.props.FloatProperty, "int": bpy.props.IntProperty, "bool": bpy.props.BoolProperty,
+            "vector": lambda **o: bpy.props.FloatVectorProperty(size=3, **o)}[kind](name="Value", update=_touch)
+    LEGACY_CLASSES[name] = type(name, (bpy.types.NodeSocket,), {
+        "bl_idname": name, "bl_label": "Value",
+        "draw": lambda self, context, layout, node, text: layout.label(text=text),
+        "draw_color_simple": classmethod(lambda cls: (0.63, 0.63, 0.63, 1.0)),
+        "__annotations__": {"default_value": prop},
+    })
+
+
+for _k in VALUE_TYPES:
+    legacy_socket(_k)
+    legacy_socket(_k, array=True)
+
 
 def all_classes() -> list:
-    """Data sockets plus every value socket variant created by the node modules (call after importing them)."""
-    return [*CLASSES, *VALUE_CLASSES.values()]
+    """Data sockets plus the legacy value sockets made by the node modules (call after importing them)."""
+    return [*CLASSES, *LEGACY_CLASSES.values()]

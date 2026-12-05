@@ -657,7 +657,7 @@ if s["Mapper"] == "baked":
         tree.links.new(tree.nodes["Mapper"].outputs["points"], fp_out.inputs["points"])
         tree.links.new(inv.outputs["value"], fp_out.inputs["selection"])
         paint = tree.nodes.new("SplattingSetPointColourNode")
-        next(s for s in paint.inputs if s.identifier == "colour").default_value = (1.0, 0.0, 0.0)
+        next(s for s in paint.inputs if s.identifier == "colour").default_value = (1.0, 0.0, 0.0, 1.0)
         tree.links.new(fp_out.outputs["points"], paint.inputs["points"])
         tree.links.new(paint.outputs["points"], vf.inputs["data"])
         vf.colour_by_array = False
@@ -981,10 +981,9 @@ if s["Mapper"] == "baked":
         tree.nodes.remove(scb)
         tree.nodes.remove(bc)
         # A tree saved with Filter Cameras' own Every N-th socket migrates to the same nodes, value kept.
-        from splatting_blender.sockets import idname as socket_idname
         old = tree.nodes.new("SplattingSelectCamerasNode")
         tree.links.new(tree.nodes["Mapper"].outputs["cameras"], old.inputs["cameras"])
-        s_every = old.inputs.new(socket_idname("int") + "_select_cameras_every", "Every N-th", identifier="every")
+        s_every = old.inputs.new("SplattingSocketInt_select_cameras_every", "Every N-th", identifier="every")
         s_every.default_value = 3
         old.sync_sockets()
         r = engine.results(tree)
@@ -1546,6 +1545,35 @@ check(r["Frame Scores"].state == "error", f"downstream of an error: {r['Frame Sc
 bad = tree.links.new(tree.nodes["Media"].outputs["videos"], tree.nodes["Pick Frames"].inputs["frames"])
 tree.update()
 check(not bad.is_valid, "Media Videos → Pick Frames' Video Frames link is invalid")
+
+# Parameters are Blender's own value sockets: a percentage slider, its value range checked when the node runs, and
+# a tree saved with the add-on's own per-parameter socket migrates with its value and links.
+st = tree.nodes.new("SplattingArrayStatisticNode")
+pct = st.inputs["Percentile"]
+check(pct.bl_idname == "NodeSocketFloatPercentage" and abs(pct.default_value - 99.0) < 1e-6,
+      f"Percentile is {pct.bl_idname} = {pct.default_value}")
+pct.default_value = 150.0
+r = engine.results(tree)
+check("at most 100" in (r[st.name].error or ""), f"out-of-range Percentile: {r[st.name].error}")
+st.inputs.remove(pct)
+legacy = st.inputs.new("SplattingSocketFloat_array_statistic_percentile", "Percentile", identifier="percentile")
+legacy.default_value = 42.0
+st.sync_sockets()
+pct = st.inputs["Percentile"]
+check(pct.bl_idname == "NodeSocketFloatPercentage" and abs(pct.default_value - 42.0) < 1e-6,
+      f"legacy Percentile socket migrates: {pct.bl_idname} = {pct.default_value}")
+check(st.outputs[0].display_shape == "DIAMOND_DOT", f"Array-carrying output shape {st.outputs[0].display_shape}")
+grp = bpy.data.node_groups.new("Menu Check", engine.TREE_IDNAME)
+ok_types = [t for t in ("NodeSocketFloat", "NodeSocketInt", "NodeSocketBool", "NodeSocketVector", "NodeSocketColor",
+                        "SplattingSocketPoints") if grp.interface.new_socket(t, in_out="INPUT", socket_type=t)]
+try:
+    grp.interface.new_socket("x", in_out="INPUT", socket_type="NodeSocketShader")
+    shader_ok = True
+except TypeError:
+    shader_ok = False
+check(len(ok_types) == 6 and not shader_ok, f"group socket menu: our types and Blender's values only ({ok_types})")
+bpy.data.node_groups.remove(grp)
+tree.nodes.remove(st)
 
 addon.unregister()
 print("RESULT:", "OK" if not FAILED else f"{len(FAILED)} FAILED: {FAILED}", flush=True)
