@@ -223,6 +223,33 @@ class JobManager:
                 gpu_busy |= j.gpu
                 cpu_count += 0 if j.gpu else 1
 
+    def _run_inline(self, j: Job, prep: dict) -> None:
+        """`prep["run"](out_dir)` → {outputs, info}, written as result.json like a worker's (error.json on failure)."""
+        import traceback
+
+        j.state, j.started, j.progress, j.samples = "running", time.time(), {}, []
+        try:
+            ret = prep["run"](j.out_dir) or {}
+            result = dict(ok=True, node_type=j.node_type, hash=j.hash, settings=prep["spec"].get("settings", {}),
+                          outputs=ret.get("outputs", {}), info=ret.get("info", {}),
+                          timings=dict(total=time.time() - j.started), finished=time.strftime("%Y-%m-%d %H:%M:%S"))
+            (j.out_dir / "result.json").write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 - shown on the node
+            if j.log_file:
+                j.log_file.write(traceback.format_exc())
+            (j.out_dir / "error.json").write_text(json.dumps(dict(ok=False, error=str(e) or type(e).__name__)),
+                                                  encoding="utf-8")
+            if j.log_file:
+                j.log_file.close()
+                j.log_file = None
+            self._end(j, "failed", str(e) or type(e).__name__)
+            return
+        if j.log_file:
+            j.log_file.close()
+            j.log_file = None
+        _move_dir(j.out_dir, j.final_dir)
+        self._end(j, "done")
+
     def _spawn(self, j: Job) -> None:
         prep = j.prepare()
         if prep.get("skip") or (Path(prep["final_dir"]) / "result.json").is_file():  # baked by the time it was its turn
@@ -246,6 +273,9 @@ class JobManager:
         j.log_file.flush()
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
         env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", **prep.get("env", {}))
+        if prep.get("run"):  # a bake that runs in Blender itself (main thread, from the timer): no worker
+            self._run_inline(j, prep)
+            return
         kw = {}
         if WINDOWS:
             kw["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP

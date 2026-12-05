@@ -146,6 +146,7 @@ MENU = [
     ("Dense", "SplattingDenseMenu", ["SplattingUndistortNode", "SplattingPatchMatchNode", "SplattingRenderPointsNode",
                                      "SplattingMonocularDepthNode", "SplattingFillDepthNode", "SplattingPromptDepthNode",
                                      "SplattingFuseDepthNode"]),
+    ("Volume", "SplattingVolumeMenu", ["SplattingVolumeToPointsNode", "SplattingSampleVolumeNode"]),
     ("Splats", "SplattingSplatsMenu", ["SplattingTrainSplatsNode", "SplattingSplatAttributesNode", "SplattingNeighbourDistanceNode",
                                        "SplattingFilterSplatsNode", "SplattingEnvironmentFromSplatsNode"]),
     ("Input Values", "SplattingValuesMenu", ["SplattingValueNode", "SplattingIntegerNode", "SplattingBooleanNode"]),
@@ -156,7 +157,7 @@ MENU = [
     ("Vector", "SplattingVectorMenu", ["SplattingCombineXYZNode", "SplattingSeparateXYZNode",
                                        "SplattingVectorMathNode"]),
     ("Utility", "SplattingUtilityMenu", ["SplattingIndexNode", "SplattingCaptureSelectionNode", "SplattingRandomValueNode",
-                                         "SplattingJoinNode", "SplattingViewerNode"]),
+                                         "SplattingJoinNode", "SplattingGeometryNodesNode", "SplattingViewerNode"]),
     # Blender's own layout nodes: the evaluation follows reroutes and ignores frames.
     ("Layout", "SplattingLayoutMenu", ["NodeFrame", "NodeReroute"]),
 ]
@@ -176,6 +177,7 @@ def _menu_class(label, idname, node_ids):
 
 
 MENU_CLASSES = [_menu_class(*m) for m in MENU]
+FIRST_GENERIC = "Input Values"
 
 
 def draw_add_menu(self, context):
@@ -184,7 +186,10 @@ def draw_add_menu(self, context):
         return
     layout = self.layout
     for cls in MENU_CLASSES:
+        if cls.bl_label == FIRST_GENERIC:  # below: values, math and utilities that work on any type above
+            layout.separator()
         layout.menu(cls.bl_idname)
+    layout.menu("NODE_MT_SplattingGroupMenu")
     layout.separator()
     layout.operator("splatting.new_tree", icon="ADD")
 

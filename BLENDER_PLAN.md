@@ -167,6 +167,7 @@ Blender 5.3 (add-on, pure bpy, no heavy deps)          Worker Python env (prefer
 | Neighbours | per frame: most covisible frames | from Covisibility |
 | Training set | frames + cameras + masks + held-out split | |
 | Splats | Gaussian parameters (PLY / checkpoint) + coordinate frame | |
+| Volume (built) | voxels on a regular grid: one row per active voxel (`ijk`, view count, colour, mean position) + voxel size + coordinate frame | Fuse Depth. Blender's own name and format: the Viewer shows a Volume object reading `volume.vdb` (grids `density`, `views`, `color`), written by Blender's bundled `openvdb` module (the worker venv has no OpenVDB build) |
 | Scene | bundle of a finished scene: matched Database, aligned Cameras (with intrinsics per device), filtered sparse Points, cleaned dense Points, final Splats, Planes, Shapes, coordinate frame | from Scene output; modules unpack what they need |
 
 ### Arrays
@@ -387,7 +388,10 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 | Fill depth (built) | B | Depth maps (measured) + Depth maps (monocular) → Depth maps | per-frame fit of the monocular map to the measured one, fill holes. Ref: `fit_inverse_depth`, `aligned_depth`, `depth_prompt` |
 | Prompt Depth Anything (built: Prompt Depth) | B | Frames + Depth maps (hole-free prompt) → Depth maps | every frame or every N-th. Ref: `predict_prompted_depth` |
 | Merge depth | L | Depth maps… → Depth maps | priority order (e.g. own PatchMatch map first, then rendered points) |
-| Voxel fusion (built: Fuse Depth) | B | Depth maps (+ masks) + Cameras → Points | stride, voxel size, min views; spills to 32 bucket files (§9). Ref: `backproject`, `voxel_key`, `per_frame_voxels`, `spill_voxels`, `fuse_bucket` |
+| Voxel fusion (built: Fuse Depth) | B | Depth maps (+ masks) + Cameras → Points, Volume | stride, voxel size, min views; spills to 32 bucket files (§9); Points = the kept voxels' mean positions, Volume = the same voxels as grids. Ref: `backproject`, `voxel_key`, `per_frame_voxels`, `spill_voxels`, `fuse_bucket` |
+| Volume to Points (built) | L | Volume → Points | Geometry Nodes' Grid to Points: one point per active voxel |
+| Sample Volume (built) | L | Points + Volume → Inside, View Count, Colour (Arrays on the Points) | Geometry Nodes' Sample Grid: the voxel each point falls into (Align / Scale followed); a volume as a mask without emulating it with points |
+| Free-space grid | B | Depth maps + Views → Volume grid `free` | how often a frame's ray passes through each voxel (the multi-view check during fusion). GPU ray marching (torch) |
 | Multi-view votes | B | Points + Depth maps + Cameras → Agree + See past (Arrays on the Points) | agree within `tol` (5 %), see past by > `free` (10 %) with the 3×3 nearest test. GPU. Then Compare → Filter Points (instant). Ref: `multiview_votes` |
 | Join, Points type (built, baked: it writes one points file) | B | Points (any number) → Points + Source (int Array) | union; Source = which input each point came from. The same Join node joins Frames and Cameras (one model: the frames any input keeps) instantly |
 
@@ -413,6 +417,15 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   (import from PLY; no export in 5.3); Frames / Depth maps / Masks → Image Editor with a frame slider.
 - **Frame** and **Reroute** (Blender's own layout nodes, Add → Layout): the evaluation follows reroutes and ignores
   frames.
+- **Mute** (M): a muted node passes the input of each output's type through (Blender's internal links), as in
+  Geometry Nodes; a muted Viewer shows nothing.
+- **Geometry Nodes** (built): runs a vanilla Geometry Nodes group on Points or Splats (a PointCloud, splat attributes
+  included) inside Blender and bakes the result; hash = the input plus a fingerprint of the group. Anything vanilla
+  nodes can do on geometry goes there instead of a custom node. Custom math stays for Arrays on frames, cameras and
+  video frames, which aren't geometry.
+- **Viewer shortcuts and previews**: Ctrl+Shift+click links a node's first data output to the active Viewer;
+  nodes with image outputs show their first picture (Blender's preview collections) in a foldable Preview section.
+  The frustum mesh carries frame, capture and the linked camera Arrays as face attributes for the Spreadsheet.
 
 ### Patterns used to split nodes (apply to new steps too)
 1. **Measure → Array → select → filter**: the expensive measure is its own (baked) node with Array outputs,
@@ -728,8 +741,9 @@ Behaviour:
 - **Synced videos**: Sync videos sits before several Place media instances; 4D points accepts several placed
   shots and fuses views that share a timestamp.
 - **Shipping**: modules ship with the add-on as templates (a bundled .blend or built by Python on demand);
-  user modules can be saved the same way. Implementation: `NodeCustomGroup` if it works for custom trees in 5.3,
-  otherwise the add-on's own Module node (§11).
+  user modules can be saved the same way. Implementation (built): a `NodeCustomGroup` subclass in the add-on tree,
+  with the add-on's own Ctrl+G / Tab / Ctrl+Tab / Ctrl+Alt+G (Blender's operators poll false in add-on trees);
+  inner nodes are keyed "Group/Node" per instance, and the group node shows and bakes the bakes inside.
 
 
 ---

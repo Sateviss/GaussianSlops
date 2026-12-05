@@ -7,7 +7,7 @@ from pathlib import Path
 
 import bpy
 
-from .. import engine
+from .. import engine, thumbnails
 from .. import prefs as P
 from ..core.hashing import output_hash
 from ..sockets import idname, shape_for, value_socket
@@ -77,6 +77,17 @@ def _op(layout, idname_, text, icon, node, **kw):
     return op
 
 
+def fold(layout, owner, prop: str):
+    """A collapsible section: a disclosure-triangle toggle for the bool `prop`, and the layout to draw into when it is
+    open (None when folded). Blender's layout panels (`panel_prop`) refuse node bodies, so nodes fold this way."""
+    open_ = getattr(owner, prop)
+    row = layout.row()
+    row.alignment = "LEFT"
+    row.prop(owner, prop, text=owner.bl_rna.properties[prop].name,
+                      icon="TRIA_DOWN" if open_ else "TRIA_RIGHT", emboss=False)
+    return layout.column() if open_ else None
+
+
 class SplattingNode:
     """Mixin for every Splatting node. Subclasses set the class attributes and sockets."""
 
@@ -107,6 +118,7 @@ class SplattingNode:
 
     last_hash: bpy.props.StringProperty(options={"HIDDEN"}, description="Hash of the last finished bake")
     show_perf: bpy.props.BoolProperty(name="Performance", default=False)
+    show_thumbnail: bpy.props.BoolProperty(name="Preview", default=True)  # open state of the preview panel
 
     @classmethod
     def poll(cls, ntree):
@@ -122,6 +134,8 @@ class SplattingNode:
         for s in [*self.inputs, *self.outputs]:
             s.display_shape = shape_for(s.bl_idname)
         self.sync_sockets()
+        # Nodes that output images show the first one on the node (Blender's own preview flag).
+        self.show_preview = any(o[2] in thumbnails.IMAGE_TYPES for o in self.outputs_def)
         engine.touch()
 
     @classmethod
@@ -262,10 +276,9 @@ class SplattingNode:
     def draw_perf(self, context, layout):
         if not self.perf_props:
             return
-        row = layout.row()
-        row.prop(self, "show_perf", icon="TRIA_DOWN" if self.show_perf else "TRIA_RIGHT", emboss=False)
-        if self.show_perf:
-            col = layout.column(align=True)
+        body = fold(layout, self, "show_perf")
+        if body is not None:
+            col = body.column(align=True)
             for prop, _pref in self.perf_props:
                 col.prop(self, prop)
             col.label(text="0 = machine default (preferences)", icon="INFO")
@@ -273,9 +286,13 @@ class SplattingNode:
     def draw_buttons(self, context, layout):
         self.draw_settings(context, layout)
         self.draw_status(context, layout, full=False)
+        if self.show_preview:
+            thumbnails.draw(self, layout, engine.result(self).outputs)
         self.draw_perf(context, layout)
 
     def draw_buttons_ext(self, context, layout):
+        if any(o[2] in thumbnails.IMAGE_TYPES for o in self.outputs_def):
+            layout.prop(self, "show_preview", text="Show Preview")
         self.draw_settings(context, layout)
         params = [s for s in self.inputs if s.identifier in self.param_ids() and not s.is_linked]
         if params:

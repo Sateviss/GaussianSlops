@@ -260,6 +260,33 @@ def _init_points(job: Job) -> tuple[np.ndarray, np.ndarray]:
     return xyz, rgb
 
 
+def splats_params(job: Job, sh_degree: int):
+    """Continue training (notebook 03 fine-tune): every Gaussian parameter from the linked Splats (Filter Splats'
+    kept ones only), SH bands padded with zeros up to `sh_degree` (never fewer than the file has). Returns
+    (params, SH degree used)."""
+    import torch
+
+    from .environment import read_splats
+
+    sh_in = job.input("splats")
+    z = read_splats(Path(sh_in["bake_dir"]) / (sh_in.get("ply") or sh_in["file"]))
+    keep = points_keep(sh_in)  # Filter Splats' mask has Filter Points' format
+    if keep is not None:
+        z = {k: v[keep] for k, v in z.items()}
+    if len(z["means"]) < 4:
+        raise JobError("the starting Splats have fewer than 4 Gaussians")
+    file_deg = int(round(np.sqrt(z["sh"].shape[1]))) - 1
+    deg = max(file_deg, sh_degree)
+    sh = np.zeros((len(z["sh"]), (deg + 1) ** 2, 3), np.float32)
+    sh[:, :z["sh"].shape[1]] = z["sh"]
+    t = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32)
+    q = z["quats"] / np.maximum(np.linalg.norm(z["quats"], axis=1, keepdims=True), 1e-12)
+    return torch.nn.ParameterDict({
+        "means": t(z["means"]), "scales": t(z["scales"]), "quats": t(q), "opacities": t(z["opacities"]),
+        "sh0": t(sh[:, :1]), "shN": t(sh[:, 1:]),
+    }).cuda(), deg
+
+
 def _save_preview(path: Path, img, gt) -> None:
     """Render | photo side by side (JPEG)."""
     import cv2
@@ -313,14 +340,26 @@ def train_splats(job: Job) -> dict:
     torch.manual_seed(0)
     np.random.seed(0)
 
-    job.progress.set(message="starting Gaussians from the points", fraction=0.0)
-    xyz, rgb = _init_points(job)
-    params = init_splats(xyz, rgb, sh_degree, float(s.get("init_opacity", 0.5)), float(s.get("init_scale", 1.0)))
-    lrs = dict(means=1.6e-4 * scene_scale, scales=5e-3, quats=1e-3, opacities=5e-2, sh0=2.5e-3, shN=2.5e-3 / 20)
+    finetune = job.input("splats", required=False) is not None
+    if finetune:
+        # Continuing from Splats: fresh optimiser, every SH band from the first step, positions at the final 1 %
+        # learning rate of a fresh run (no decay), so trained detail isn't shaken loose.
+        job.progress.set(message="starting from the linked splats", fraction=0.0)
+        params, sh_degree = splats_params(job, sh_degree)
+        start = f"from {len(params['means']):,} Gaussians"
+    else:
+        job.progress.set(message="starting Gaussians from the points", fraction=0.0)
+        xyz, rgb = _init_points(job)
+        params = init_splats(xyz, rgb, sh_degree, float(s.get("init_opacity", 0.5)), float(s.get("init_scale", 1.0)))
+        start = f"from {len(xyz):,} points"
+    n_start = len(params["means"])
+    lrs = dict(means=1.6e-4 * scene_scale * (0.01 if finetune else 1.0), scales=5e-3, quats=1e-3, opacities=5e-2,
+               sh0=2.5e-3, shN=2.5e-3 / 20)
     optimizers = {k: SelectiveAdam([{"params": params[k], "lr": lr, "name": k}], eps=1e-15, betas=(0.9, 0.999))
                   for k, lr in lrs.items()}
-    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"], gamma=0.01 ** (1 / steps))
-    cap = max(int(float(s.get("max_gaussians", 1.0)) * 1e6), len(xyz))
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizers["means"],
+                                                       gamma=1.0 if finetune else 0.01 ** (1 / steps))
+    cap = max(int(float(s.get("max_gaussians", 1.0)) * 1e6), n_start)
     strategy = MCMCStrategy(cap_max=cap, refine_stop_iter=int(steps * 25 / 30))
     state = strategy.initialize_state()
     strategy.check_sanity(params, optimizers)
@@ -358,7 +397,7 @@ def train_splats(job: Job) -> dict:
             ahead.append((j, pool.submit(load, j)))
         i, fut = ahead.pop(0)
         gt = torch.from_numpy(fut.result()).cuda(non_blocking=True).float() / 255
-        sh_now = min(step // 1000, sh_degree)
+        sh_now = sh_degree if finetune else min(step // 1000, sh_degree)
         img, info = render(params, views[i], sh_now, antialiased)
         l1 = (img - gt).abs().mean()
         loss = 0.8 * l1 + 0.2 * (1 - ssim(img.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None]))
@@ -396,7 +435,7 @@ def train_splats(job: Job) -> dict:
     metrics = dict(steps=steps, gaussians=len(p["means"]), minutes=round(seconds / 60, 1), scene_scale=scene_scale,
                    test_psnr=evals[-1][1] if evals else None, history=history, evals=evals)
     (job.out_dir / "metrics.json").write_text(json.dumps(metrics))
-    info = {"Gaussians": f"{len(p['means']):,} (from {len(xyz):,} points)",
+    info = {"Gaussians": f"{len(p['means']):,} ({start})",
             "frames": f"{len(train_ids):,} trained, {len(test):,} held out",
             "PSNR": (f"held-out {evals[-1][1]:.2f} dB · " if evals else "") + f"train {psnr_train:.2f} dB",
             "time": f"{seconds / 60:.1f} min ({steps / max(seconds, 1e-6):.1f} steps/s)"}

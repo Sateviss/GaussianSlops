@@ -35,6 +35,10 @@ Milestones from the plan (§10):
 - [x] **Filter Cameras**: an instant subset of the frames (a Selection: Capture Selection, Index → Modulo → Compare, Pick Cameras, …) as a kept-frame mask that the Viewer and every node reading Cameras honour; baked nodes work on the model with only those frames.
 - [x] **Splats, first version**: Undistort (COLMAP's image undistorter on the linked Frames, cameras rescaled to their size first) → **Views** (frames + matching pinhole cameras in one link; Resize Frames resizes them, cameras included) → Train Splats (gsplat MCMC + SelectiveAdam from the Points, held-out PSNR, `splats.ply` in the bake) → Viewer (Blender 5.3's own Gaussian splats, all SH bands, updated live while training every *Update Every* steps). Sample scene: 7000 steps in 2.6 min, held-out 23.8 dB; at 1600 px, 10 000 steps, 2 M Gaussians: 5.5 min, 24.8 dB.
 - [x] **Dense, first part (AI depth)**: Monocular Depth (Depth Anything V2) and Render Points (the Points seen from each frame; SfM points: only the ones the frame observed) or PatchMatch (COLMAP's CUDA binary, photometric + geometric pass) → Fill Depth (holes filled by the relative maps, fitted per frame) → Prompt Depth (Prompt Depth Anything) → Fuse Depth (voxel fusion, spilled to 32 bucket files) → Points. Depth maps are float16 `.npy` per frame (the worker's OpenCV has no OpenEXR); the Viewer shows them coloured. Model weights download once into the Model Cache (`tmp/models` in a dev checkout). The Viewer's Show as Dots draws Splats as plain points.
+- [x] **Blender conventions**: Mute (M) passes a node's input through; node groups (Ctrl+G, Tab / Ctrl+Tab to enter and leave, Ctrl+Alt+G to ungroup, Add → Group) whose inner nodes keep their own bakes; Ctrl+Shift+click links a node to the Viewer; thumbnails on nodes with image outputs (folded under Preview, switched by Show Preview); Preview and Performance fold like panels; the Viewer's frustum mesh carries frame, capture and the linked camera Arrays as face attributes for the Spreadsheet; the Add menu separates data nodes from the generic ones below.
+- [x] **Geometry Nodes node**: runs a vanilla Geometry Nodes group on Points or Splats inside Blender and bakes the result (`points.npz` / `splats.ply`), so selections and edits on geometry can use Blender's own nodes.
+- [x] **Train → filter → train**: Train Splats continues from linked Splats instead of Points (every Gaussian kept, all SH bands from the first step, positions at a small constant learning rate).
+- [x] **Volume**: Fuse Depth's voxels as a Volume link too; the Viewer shows it as a native Volume object (`volume.vdb` written by Blender's bundled openvdb: grids density, views, color); Volume to Points and Sample Volume (inside / view count / colour of the voxel each point falls into, as Arrays on the Points).
 - [ ] M2 rest · M3 rest (mirrors, shapes) · M4 rasters & masks · M5 dense rest (Covisibility, COLMAP fusion, Merge depth, Multi-view votes) · M6 splats · M7 polish · M8 4D points · M9 4D splats
 
 ## Setup (Windows)
@@ -92,6 +96,7 @@ the handle, so they are instant.
 | **Points** | A 3D point cloud (`points.npz`: position, colour, per-point attributes, tracks) in the coordinates of its Cameras, with an optional kept-point mask (Filter Points). |
 | **Markers** | ArUco markers: id and the four corners in 3D. |
 | **Depth Maps** | One depth map per frame of Views (`depth/<capture>/<frame>.npy`, float16, 0 = no data): *relative* (Monocular Depth: inverse depth, no scale) or *metric* (model units). |
+| **Volume** | Voxels on a regular grid (Fuse Depth): one row per active voxel (`ijk` index, view count, colour, mean position) and the voxel size, in the Views' coordinates. Shown as a Volume object (`volume.vdb`, grids density, views, color). |
 | **Splats** | Trained Gaussians: `splats.ply` (standard 3DGS PLY, which the Viewer reads too) and the checkpoint. |
 | **Array** | One number (or vector) per element of a domain: per frame of Video Frames or Cameras, per point of Points; grouped per capture. Measures (sharpness, reprojection error, distance, …) feed Math / Compare into a **Selection** (a boolean Array). |
 | **Value**, **Integer**, **Boolean**, **Vector** | Plain numbers between nodes, like Geometry Nodes' value sockets. Diamond sockets also take an Array and work per element. |
@@ -156,12 +161,14 @@ through Math/Compare, is drawn for that data's elements (like Geometry Nodes fie
 | Monocular Depth | B | Views → Depth Maps (relative) | Depth Anything V2 (Small / Base / Large) per frame. Only a hole filler. |
 | Fill Depth | B | Depth Maps (measured) + Depth Maps (relative) → Depth Maps | Measured maps averaged down to Long Side (256), holes filled by the relative depth fitted per frame (scale + shift of inverse depth, robust): a hole-free prompt. |
 | Prompt Depth | B | Views + Depth Maps (prompt) → Depth Maps | Prompt Depth Anything (Small / Large): sharp full-frame depth at the prompt's scale. |
-| Fuse Depth | B | Depth Maps + Views → Points | Back-projection (depth edges dropped), one point per voxel seen by ≥ Min Views frames; views count per point. |
+| Fuse Depth | B | Depth Maps + Views → Points, Volume | Back-projection (depth edges dropped), one voxel per Voxel Size cube seen by ≥ Min Views frames; Points = the voxels' mean positions (views count per point), Volume = the same voxels as grids. |
+| Volume to Points | L | Volume → Points | One point per active voxel (mean position, colour, view count). |
+| Sample Volume | L | Points + Volume → Array ×3 | Inside (the point's voxel is active), View Count and Colour of the voxel each point falls into (Align / Scale followed), for Compare / Filter Points. |
 
 **Splats**
 | Node | | In → Out | What it does |
 |---|---|---|---|
-| Train Splats | B | Views + Points → Splats | gsplat (MCMC, SelectiveAdam) at the Views' size; held-out PSNR on the frames the optional Held Out selection marks (e.g. Index → Modulo 8 → Compare = 0), preview image; Update Every N steps shows the splats in the Viewer while training. |
+| Train Splats | B | Views + Points or Splats → Splats | gsplat (MCMC, SelectiveAdam) at the Views' size; held-out PSNR on the frames the optional Held Out selection marks (e.g. Index → Modulo 8 → Compare = 0), preview image; Update Every N steps shows the splats in the Viewer while training. |
 | Splat Attributes | L | Splats → Array ×4 | Opacity, Size (largest σ, scene units), Flatness (smallest ÷ largest σ) and Colour (vector) of each Gaussian, for Compare → Filter Splats. |
 | Neighbour Distance | B | Splats or Points → Array | Mean distance to the K nearest neighbours (KD-tree in a worker): large = isolated floaters. Notebook 03's cut-off = Array Statistic mean + 2 × std. |
 | Filter Splats | L | Splats (+ Selection) → Splats | Keeps the Gaussians the Selection marks true (a mask over the same file, instant); the Viewer and Environment from Splats use only those. Unlinked: all. |
@@ -178,12 +185,18 @@ Vector Math. All work on single numbers or per element on Arrays.
 | Capture Selection | L | Data (Cameras, Views, Frames or Video Frames) → Array | Yes for the frames of the captures ticked in its dropdown (none ticked: all). On Video Frames it limits Pick Frames to those captures. |
 | Random Value | L | (Points or Cameras) → Array or field | A random value per element from a seed: Boolean with a Probability (a Selection: Filter Points keeps a random share), Float (Uniform Min–Max, Normal, Exponential, Log-Normal), Integer (Uniform Min–Max, Poisson). With nothing linked it is a field, made on the data of the node it reaches. On Points the values are drawn over the whole points file, so each point keeps its value through earlier filters. |
 | Join | L / B | Frames…, Cameras… or Points… → the same type (Points: + Source Array) | Type picks what it joins, like Geometry Nodes' Join Geometry. Frames: captures into one link, each capture its own camera (instant). Cameras: the frames any input keeps, one model (e.g. Filter Cameras of the photos + Filter Cameras of every 3rd video frame; instant). Points: one points file, kept points only, each input's coordinate frame applied, attributes kept where present, Source = which input each point came from (baked). Saved Combine Frames / Merge Points nodes become Joins. |
+| Geometry Nodes | B (in Blender) | Points or Splats → the same type | Runs the chosen Geometry Nodes group (vanilla nodes: Delete Geometry, Named Attribute, Compare, …) on the data as a point cloud and bakes what comes out; the attributes (splat ones included) come back with it. New makes a pass-through group to start from. |
 
 Viewer: images and plots in the Image Editor; Cameras and Views as frustums (Look Through Camera puts
 a Blender camera at a frame with its photo behind), Points as a point cloud (coloured by an Array on request),
 Markers as red brackets with their id, Splats as Blender's own Gaussian splats (a point cloud of type 3D Gaussian
 Splat; while Train Splats runs, its latest snapshot; Show as Dots: plain points in the base colour, opacity ≥ 0.1),
-Depth Maps in the Image Editor (near warm, far cool, no data black).
+Depth Maps in the Image Editor (near warm, far cool, no data black), Volumes as Volume objects (Principled Volume
+coloured by the `color` grid).
+
+**Groups**: Ctrl+G groups the selected nodes (links across the edge become group inputs and outputs), Tab enters
+the active group, Ctrl+Tab leaves it, Ctrl+Alt+G ungroups; Add → Group adds Group Input / Output and existing
+groups. Every instance bakes its inner nodes on their own hashes; the group node shows their state and bakes them.
 
 ## Tests
 

@@ -13,6 +13,13 @@ class SplattingTree(bpy.types.NodeTree):
     bl_label = "Splatting"
     bl_icon = "OUTLINER_DATA_POINTCLOUD"
 
+    def interface_update(self, context):
+        """The group's inputs/outputs changed (N panel, Group tab): every group node using it follows."""
+        from .nodes import groups
+
+        groups.sync_all()
+        engine.touch()
+
     def update(self):
         sync_reroutes(self)
         # A reroute dropped onto a link is wired in after this update runs: sync again once Blender is done.
@@ -20,10 +27,15 @@ class SplattingTree(bpy.types.NodeTree):
             name = self.name
             bpy.app.timers.register(lambda: _resync(name), first_interval=0.0)
         # Links between incompatible link types are drawn red and ignored by the evaluation.
+        from .nodes import groups
+
+        groups.sync_all()  # group nodes follow their trees' interfaces
         for link in self.links:
             ok = compatible(link.from_socket.bl_idname, link.to_socket.bl_idname)
             if link.from_node.bl_idname == "NodeReroute" or link.to_node.bl_idname == "NodeReroute":
                 ok = True
+            if "NodeSocketVirtual" in (link.from_socket.bl_idname, link.to_socket.bl_idname):
+                ok = True  # Group Input / Output's empty socket: Blender adds an interface item for it
             if link.is_valid != ok:
                 link.is_valid = ok
         engine.touch()

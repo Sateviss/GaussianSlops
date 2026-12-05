@@ -471,17 +471,25 @@ def spill_voxels(files: list, key, sx, sc, cnt) -> int:
 
 def fuse_bucket(path: Path, min_views: int):
     """Points of one bucket: entries of a voxel merged, voxels seen by ≥ min_views frames kept, mean position and
-    colour. Returns (xyz, rgb, views)."""
+    colour. Returns (xyz, rgb, views, ijk = the voxels' integer indices)."""
     d = np.fromfile(path, VOXEL)
     if not len(d):
-        return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8), np.zeros(0, np.int32)
+        return (np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8), np.zeros(0, np.int32),
+                np.zeros((0, 3), np.int32))
     uk, inv = np.unique(d["key"], return_inverse=True)
     views = np.bincount(inv)
     keep = views >= min_views
     n = np.bincount(inv, d["cnt"])[keep]
     xyz = np.stack([np.bincount(inv, d["sx"][:, i])[keep] for i in range(3)], 1) / n[:, None]
     rgb = np.stack([np.bincount(inv, d["sc"][:, i])[keep] for i in range(3)], 1) / n[:, None]
-    return xyz.astype(np.float32), rgb.round().clip(0, 255).astype(np.uint8), views[keep].astype(np.int32)
+    return (xyz.astype(np.float32), rgb.round().clip(0, 255).astype(np.uint8), views[keep].astype(np.int32),
+            voxel_index(uk[keep]))
+
+
+def voxel_index(key: np.ndarray) -> np.ndarray:
+    """`voxel_key` back to integer voxel indices (i, j, k): voxel (i, j, k) spans [i, i + 1) × voxel size."""
+    m = (1 << 21) - 1
+    return (np.stack([(key >> 42) & m, (key >> 21) & m, key & m], 1) - (1 << 20)).astype(np.int32)
 
 
 @node("fuse_depth")
@@ -489,7 +497,8 @@ def fuse_depth(job: Job) -> dict:
     """Metric depth maps → one point cloud: every frame's depth back-projected through its camera (depth edges
     dropped), one entry per voxel per frame, voxels seen by enough frames kept (mean position and colour). Frames'
     voxels spill to 32 bucket files in the bake and are merged one bucket at a time (all frames at once ran out of
-    memory in the notebooks), then removed."""
+    memory in the notebooks), then removed. The kept voxels are both outputs: Points (mean positions) and a Volume
+    (their indices `ijk` on the voxel grid)."""
     s = job.settings
     dh, vh = job.input("depth"), job.input("views")
     if dh.get("kind") != "metric":
@@ -534,13 +543,17 @@ def fuse_depth(job: Job) -> dict:
     xyz = np.concatenate([p[0] for p in parts])
     rgb = np.concatenate([p[1] for p in parts])
     views = np.concatenate([p[2] for p in parts])
-    np.savez(job.out_dir / "points.npz", xyz=xyz, rgb=rgb, views=views)
+    ijk = np.concatenate([p[3] for p in parts])
+    # One file for both outputs: the Points are the voxels' mean positions, the Volume their grid (ijk × voxel).
+    np.savez(job.out_dir / "points.npz", xyz=xyz, rgb=rgb, views=views, ijk=ijk)
     info = {"points": f"{len(xyz):,} (voxels seen by ≥ {min_views} of {len(keys):,} frames)",
             "voxel entries": f"{entries:,} ({entries * VOXEL.itemsize / 2**30:.1f} GB spilled)"}
     if len(views):
         info["views"] = f"median {int(np.median(views))} frames per point"
     handle = dict(type="points", file="points.npz", n=len(xyz), attributes={"views": "int"}, coords=vh.get("coords"))
-    return dict(outputs={"points": handle}, info=info)
+    volume = dict(type="volume", file="points.npz", n=len(xyz), voxel=voxel, grids={"views": "int", "color": "vector"},
+                  coords=vh.get("coords"))
+    return dict(outputs={"points": handle, "volume": volume}, info=info)
 
 
 # ---- PatchMatch --------------------------------------------------------------------------------------

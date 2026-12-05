@@ -231,16 +231,16 @@ class SplattingPromptDepthNode(_DepthNode, bpy.types.Node):
 
 
 class SplattingFuseDepthNode(_DepthNode, bpy.types.Node):
-    """Depth maps → Points: every frame's depth back-projected through its camera (depth edges dropped), one point
-    per voxel at the mean position and colour, kept when enough frames saw it. Spills to disk, so thousands of
-    frames fit in memory"""
+    """Depth maps → Points and a Volume: every frame's depth back-projected through its camera (depth edges
+    dropped), one voxel per Voxel Size cube, kept when enough frames saw it. Points = the voxels' mean positions and
+    colours; Volume = the same voxels as grids. Spills to disk, so thousands of frames fit in memory"""
 
     bl_idname = "SplattingFuseDepthNode"
     bl_label = "Fuse Depth"
     bl_icon = "STICKY_UVS_DISABLE"
 
     node_type = "fuse_depth"
-    node_version = 1
+    node_version = 2  # 2: Volume output
     inputs_def = (("depth", "Depth Maps", "depth_maps", False), ("views", "Views", "views", False))
     input_tips = {"depth": "Metric depth maps (Prompt Depth, Fill Depth or Render Points)",
                   "views": "The Views the maps were made from (cameras and colours)"}
@@ -257,8 +257,10 @@ class SplattingFuseDepthNode(_DepthNode, bpy.types.Node):
               description="Drop depth edges: |∇ log depth| per map pixel above this (foreground and background "
                           "blur together there)")),
     )
-    outputs_def = (("points", "Points", "points"),)
-    output_tips = {"points": "The fused points (with a views count per point: Point Attributes)"}
+    outputs_def = (("points", "Points", "points"), ("volume", "Volume", "volume"))
+    output_tips = {"points": "The fused points (with a views count per point: Point Attributes)",
+                   "volume": "The same voxels as a Volume (grids density, views, color): a Volume object in the "
+                             "Viewer, Sample Volume for masks, Volume to Points"}
     required_inputs = ("depth", "views")
 
     def convert_inputs(self, inputs):

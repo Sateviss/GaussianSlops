@@ -12,7 +12,7 @@ import bpy
 from ..core import splats as splat_files
 from ..engine import NodeError
 from ..sockets import value_socket
-from .base import SplattingNode, on_change
+from .base import SplattingNode, fold, on_change
 
 value_socket("int", owner="train_splats_test_every")  # removed parameter: registered so saved values migrate
 
@@ -45,21 +45,26 @@ class SplattingUndistortNode(SplattingNode, bpy.types.Node):
 
 class SplattingTrainSplatsNode(SplattingNode, bpy.types.Node):
     """Train Gaussian splats with gsplat on the GPU: MCMC densification, only the Gaussians a frame sees are
-    updated (SelectiveAdam). Frames marked in Held Out are never trained on and measure PSNR. Starts from the Points"""
+    updated (SelectiveAdam). Frames marked in Held Out are never trained on and measure PSNR. Starts from the Points,
+    or continues from linked Splats"""
 
     bl_idname = "SplattingTrainSplatsNode"
     bl_label = "Train Splats"
     bl_icon = "SHADING_RENDERED"
 
     node_type = "train_splats"
-    node_version = 2  # 2: held-out frames from a Selection (Index → Math → Compare) instead of Hold Out Every
+    node_version = 3  # 3: continue from Splats (fine-tune); 2: held-out frames from a Selection
     gpu = True
     inputs_def = (("views", "Views", "views", False), ("points", "Points", "points", False),
-                  ("held_out", "Held Out", "array", False))
+                  ("splats", "Splats", "splats", False), ("held_out", "Held Out", "array", False))
     array_inputs = {"held_out": "views"}
     input_tips = {"views": "Undistorted Views (Undistort, then Resize Frames for a smaller training size): trained "
                            "at their own size",
-                  "points": "Starting points in the same coordinates (Filter Points' kept points only)",
+                  "points": "Starting points in the same coordinates (Filter Points' kept points only). Either "
+                            "Points or Splats",
+                  "splats": "Optional: continue from these splats instead of Points (e.g. Train → Filter Splats → "
+                            "Train): every Gaussian kept as it is, all SH bands from the first step, positions at a "
+                            "small constant learning rate",
                   "held_out": "Optional: frames never trained on, which measure the held-out PSNR (true/false per "
                               "frame of these Views), e.g. Index → Math Modulo 8 → Compare = 0. A Boolean false = none. "
                               "Unlinked: none"}
@@ -80,7 +85,7 @@ class SplattingTrainSplatsNode(SplattingNode, bpy.types.Node):
     )
     outputs_def = (("splats", "Splats", "splats"),)
     output_tips = {"splats": "The trained Gaussians (splats.ply in the bake, standard 3DGS PLY)"}
-    required_inputs = ("views", "points")
+    required_inputs = ("views",)
     hashed_props = ("antialiased",)
     perf_props = (("update_every", None), ("loader_threads", None))
 
@@ -119,6 +124,8 @@ class SplattingTrainSplatsNode(SplattingNode, bpy.types.Node):
         super().sync_sockets()
 
     def convert_inputs(self, inputs):
+        if not inputs.get("points") and not inputs.get("splats"):
+            raise NodeError("connect Points (a fresh start) or Splats (continue training)")
         v = inputs["views"]
         if v.get("ready") and (v.get("space") or {}).get("kind") != "undistorted":
             raise NodeError("gsplat needs pinhole frames: link Undistort's Views")
@@ -151,10 +158,9 @@ class SplattingTrainSplatsNode(SplattingNode, bpy.types.Node):
         layout.prop(self, "update_every")
 
     def draw_perf(self, context, layout):
-        row = layout.row()
-        row.prop(self, "show_perf", icon="TRIA_DOWN" if self.show_perf else "TRIA_RIGHT", emboss=False)
-        if self.show_perf:
-            layout.prop(self, "loader_threads")
+        body = fold(layout, self, "show_perf")
+        if body is not None:
+            body.prop(self, "loader_threads")
 
 
 CLASSES = [SplattingUndistortNode, SplattingTrainSplatsNode]

@@ -1,6 +1,7 @@
 """Viewer objects in the 3D viewport (BLENDER_PLAN.md §7 Utility, §8): Cameras → one mesh of frustums, Points →
 a native PointCloud object carrying every per-point value as an attribute; Splats → Blender's own Gaussian splats
-(a point cloud of type 3D Gaussian Splat, all SH bands). Filtered Points show only the points they
+(a point cloud of type 3D Gaussian Splat, all SH bands); Volume → a native Volume object reading the
+voxels' `volume.vdb` (volumes.py). Filtered Points show only the points they
 keep. Colour: the points' own, or Set Point Colour's (`colour` in the handle), or one of the Arrays linked to the
 same Viewer and measured on the Points (blue → yellow over its 1st–99th percentile); those Arrays are attributes too.
 
@@ -18,7 +19,7 @@ from pathlib import Path
 import bpy
 import numpy as np
 
-from .core import arrays
+from .core import arrays, sfm
 from .core import coords
 
 COLLECTION = "Splatting Viewer"
@@ -77,8 +78,9 @@ def _replace(name: str, data):
         return obj
     old, obj.data = obj.data, data
     if old is not None and old.users == 0:
-        (bpy.data.meshes if isinstance(old, bpy.types.Mesh) else bpy.data.curves if isinstance(old, bpy.types.Curve)
-         else bpy.data.pointclouds).remove(old)
+        coll = _data_collection(old)
+        if coll is not None:
+            coll.remove(old)
     return obj
 
 
@@ -186,9 +188,26 @@ def set_camera_view(on: bool) -> None:
                 a.tag_redraw()
 
 
-def show_cameras(name: str, h: dict, scale: float = 1.0):
+def camera_values(h: dict, entries: list[tuple[str, dict]]) -> list[tuple[str, np.ndarray]]:
+    """(name, one value per shown frame) of the linked Arrays measured on these Cameras (groups per capture, in
+    frame order, so their concatenation runs over the kept frames like the Cameras file)."""
+    n, out = int(h.get("n") or 0), []
+    for name, a in entries:
+        if not arrays.is_array(a) or not a.get("ready") or a.get("domain") not in (h.get("hash"), *h.get("aliases", [])):
+            continue
+        try:
+            v = np.concatenate(arrays.load(a))
+        except (arrays.ArrayError, ValueError):
+            continue
+        if len(v) == n:
+            out.append((name, v))
+    return out
+
+
+def show_cameras(name: str, h: dict, scale: float = 1.0, extra: list | None = None):
     """One frustum per registered frame: apex at the camera centre, a rectangle in front with the frame's
-    aspect and field of view."""
+    aspect and field of view. The rectangle is a face (the object draws as wire), so the Spreadsheet lists one row
+    per frame on its Face domain: frame number, capture number and the linked Arrays measured on these Cameras."""
     z = load_npz(h)
     R, C, K = z["R"], z["C"], z["K"]
     depth = 0.03 * spread(C) * scale
@@ -208,8 +227,31 @@ def show_cameras(name: str, h: dict, scale: float = 1.0):
     mesh.vertices.foreach_set("co", verts.astype(np.float32).ravel())
     mesh.edges.add(len(edges))
     mesh.edges.foreach_set("vertices", edges.astype(np.int32).ravel())
-    mesh.update()
+    quads = (np.array([1, 2, 3, 4])[None] + base).astype(np.int32)
+    mesh.loops.add(4 * n)
+    mesh.loops.foreach_set("vertex_index", quads.ravel())
+    mesh.polygons.add(n)
+    mesh.polygons.foreach_set("loop_start", np.arange(0, 4 * n, 4, dtype=np.int32))
+    mesh.update(calc_edges=True)
+    names = z.get("names")
+    caps = sfm.capture_groups(names) if names is not None else []
+    cap_index = np.zeros(n, np.int32)
+    for i, (_c, a, b) in enumerate(caps):
+        cap_index[a:b] = i
+    columns = [("frame", np.arange(n, dtype=np.int32)), ("capture", cap_index), *(extra or [])]
+    for key, v in columns:
+        v = np.asarray(v)
+        if mesh.attributes.get(key) is not None:  # two links of one name: the first wins
+            continue
+        if v.ndim == 2 and v.shape[1] == 3:
+            a = mesh.attributes.new(key, "FLOAT_VECTOR", "FACE")
+            a.data.foreach_set("vector", v.astype(np.float32).ravel())
+        elif v.ndim == 1:
+            kind = "INT" if np.issubdtype(v.dtype, np.integer) or v.dtype == bool else "FLOAT"
+            a = mesh.attributes.new(key, kind, "FACE")
+            a.data.foreach_set("value", v.astype(np.int32 if kind == "INT" else np.float32))
     obj = _replace(name, mesh)
+    obj.display_type = "WIRE"
     _orient(obj, h)
     obj["splatting_hash"] = h.get("hash", "")
     obj["splatting_cameras"] = cameras_file(h)
@@ -417,6 +459,41 @@ def show_splats(name: str, h: dict, dots: bool = False, cameras: dict | None = N
     return obj
 
 
+VOLUME_MATERIAL = "Splatting Volume"
+
+
+def _volume_material():
+    """Principled Volume coloured by the `color` grid, its density from `density` (the voxels' own colours in
+    EEVEE and Cycles)."""
+    mat = bpy.data.materials.get(VOLUME_MATERIAL)
+    if mat is None:
+        mat = bpy.data.materials.new(VOLUME_MATERIAL)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        pv = nt.nodes.new("ShaderNodeVolumePrincipled")
+        pv.inputs["Color Attribute"].default_value = "color"
+        pv.inputs["Density Attribute"].default_value = "density"
+        pv.inputs["Density"].default_value = 50.0
+        pv.location, out.location = (-300, 0), (0, 0)
+        nt.links.new(pv.outputs["Volume"], out.inputs["Volume"])
+    return mat
+
+
+def show_volume(name: str, h: dict):
+    """A Volume object reading the voxels' `volume.vdb` (written once by volumes.vdb_file)."""
+    from . import volumes
+
+    path = volumes.vdb_file(h)
+    vol = bpy.data.volumes.new(name)
+    vol.filepath = str(path)
+    vol.materials.append(_volume_material())
+    obj = _replace(name, vol)
+    _orient(obj, h)
+    return obj
+
+
 def _red_material():
     mat = bpy.data.materials.get(MARKER_MATERIAL)
     if mat is None:
@@ -507,7 +584,7 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
     if look is not None and cams is not None:
         keep.append(look_through(f"{prefix}: camera", cams, camera_index(cams, *look)).name)
     for name, h in entries:
-        if not h.get("ready") or h.get("type") not in (*CAMERA_TYPES, "points", "markers", "splats"):
+        if not h.get("ready") or h.get("type") not in (*CAMERA_TYPES, "points", "markers", "splats", "volume"):
             continue
         if h["type"] in CAMERA_TYPES and not frustums:
             continue
@@ -529,9 +606,11 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
                 obj["splatting_cameras"] = cameras_file(h)
             continue
         if h["type"] in CAMERA_TYPES:
-            obj = show_cameras(obj_name, h)
+            obj = show_cameras(obj_name, h, extra=camera_values(h, entries))
         elif h["type"] == "splats":
             obj = show_splats(obj_name, h, dots=splat_dots, cameras=cams)
+        elif h["type"] == "volume":
+            obj = show_volume(obj_name, h)
         else:
             obj = show_points(obj_name, h, cameras=cams, extra=extra, colour_by=0 if colour_by_array else -1)
         obj["splatting_hash"] = sig
@@ -558,7 +637,8 @@ def remove_all(prefix: str) -> None:
 
 def _data_collection(data):
     for t, coll in ((bpy.types.Mesh, bpy.data.meshes), (bpy.types.Curve, bpy.data.curves),
-                    (bpy.types.PointCloud, bpy.data.pointclouds), (bpy.types.Camera, bpy.data.cameras)):
+                    (bpy.types.PointCloud, bpy.data.pointclouds), (bpy.types.Camera, bpy.data.cameras),
+                    (bpy.types.Volume, bpy.data.volumes)):
         if isinstance(data, t):
             return coll
     return None

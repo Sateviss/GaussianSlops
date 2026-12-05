@@ -99,7 +99,7 @@ class SplattingEnvironmentFromSplatsNode(SplattingNode, bpy.types.Node):
 
 
 def _hdr_of(node) -> Path | None:
-    r = engine.results(node.id_data).get(node.name)
+    r = engine.result(node)
     h = (r.outputs or {}).get("environment") if r and r.state == "baked" else None
     if not h:
         return None

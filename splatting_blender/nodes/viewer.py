@@ -93,27 +93,23 @@ def items(h: dict | None) -> list[tuple]:
 
 
 def sources(node) -> list[tuple[str, dict]]:
-    """(name, handle) per link into the Data socket, in link order. The name is the source node's label, plus
-    the output's name when the node has several outputs."""
-    res = engine.results(node.id_data)
+    """(name, handle) per link into the Data socket, in link order (through reroutes, muted nodes and groups).
+    The name is the source node's label, plus the output's name when the node has several outputs."""
+    r = engine.result(node)
+    top, _key = engine.node_key(node)
+    res = engine.all_results(top)
     out = []
-    for sock in node.inputs:
-        if sock.identifier != "data":
+    for (key, sid), h in zip(r.sources.get("data", []), (r.inputs or {}).get("data") or []):
+        src = engine.resolve_key(top, key) if key else None
+        if src is None:
             continue
-        for link in engine._input_links(sock):
-            src = engine.source_socket(link)
-            if src is None or src.node.mute or not engine.is_ours(src.node):
-                continue
-            r = res.get(src.node.name)
-            h = r.outputs.get(src.identifier) if r else None
-            if h is None:
-                continue
-            if not h.get("ready") and hasattr(src.node, "live_output"):  # a running bake's latest snapshot
-                h = src.node.live_output(src.identifier, r) or h
-            name = src.node.label or src.node.name
-            if len(src.node.outputs) > 1:
-                name = f"{name} · {src.name}"
-            out.append((name, h))
+        sock = next((s for s in src.outputs if s.identifier == sid), None)
+        if not h.get("ready") and hasattr(src, "live_output"):  # a running bake's latest snapshot
+            h = src.live_output(sid, res.get(key)) or h
+        name = src.label or src.name
+        if len(src.outputs) > 1 and sock is not None:
+            name = f"{name} · {sock.name}"
+        out.append((name, h))
     return out
 
 
@@ -567,9 +563,9 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
                 what = "relative (larger = closer)" if h.get("kind") == "relative" else "depth in model units"
                 box.label(text=f"    {h.get('n', 0):,} maps, {what} → Image Editor (near warm, far cool)",
                           icon="IMAGE_ZDEPTH")
-            elif h.get("type") in ("cameras", "views", "points", "markers", "splats"):
+            elif h.get("type") in ("cameras", "views", "points", "markers", "splats", "volume"):
                 what = {"cameras": "frames", "views": "frames", "points": "points", "markers": "markers",
-                        "splats": "Gaussians"}[h["type"]]
+                        "splats": "Gaussians", "volume": "voxels"}[h["type"]]
                 live = " (training, latest snapshot)" if h.get("live") else ""
                 box.label(text=f"    {h.get('n', 0):,} {what}{live} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
                 if h["type"] == "points":
@@ -647,12 +643,12 @@ def refresh_viewers():
             if n.bl_idname != SplattingViewerNode.bl_idname:
                 continue
             entries = sources(n)
-            sig = tuple((name, h.get("hash"), bool(h.get("ready"))) for name, h in entries), n.index
+            sig = tuple((name, h.get("hash"), bool(h.get("ready"))) for name, h in entries), n.index, n.mute
             key = n.as_pointer()
             if _last_sig.get(key) != sig:
                 _last_sig[key] = sig
-                if not any(s.is_linked for s in n.inputs):
-                    scene3d.remove_all(n.name)  # every link removed: nothing to show
+                if n.mute or not any(s.is_linked for s in n.inputs):
+                    scene3d.remove_all(n.name)  # muted, or every link removed: nothing to show
                 elif all(h.get("ready") for _n, h in entries):
                     try:
                         refresh(n)

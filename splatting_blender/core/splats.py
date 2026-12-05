@@ -79,3 +79,27 @@ def read_dots(path: Path) -> dict[str, np.ndarray]:
     rgb = np.clip(0.5 + SH_C0 * np.stack([f(f"f_dc_{i}") for i in range(3)], 1), 0.0, 1.0)
     return dict(position=np.stack([f("x"), f("y"), f("z")], 1), rgb=rgb,
                 opacity=1.0 / (1.0 + np.exp(-f("opacity"))))
+
+
+def write(path: Path, position, sh0, shN, opacity, scale, rotation) -> None:
+    """The standard 3DGS PLY (the layout `read` reads): opacity 0..1 → logit, scale σ → log, SH channel-major."""
+    position = np.asarray(position, np.float32)
+    n = len(position)
+    shN = np.asarray(shN, np.float32).reshape(n, -1, 3)
+    k = shN.shape[1]
+    op = np.clip(np.asarray(opacity, np.float64), 1e-6, 1 - 1e-6)
+    cols = [("x", position[:, 0]), ("y", position[:, 1]), ("z", position[:, 2])]
+    cols += [(f"f_dc_{i}", np.asarray(sh0, np.float32)[:, i]) for i in range(3)]
+    rest = shN.transpose(0, 2, 1).reshape(n, 3 * k)  # all red, then all green, then all blue
+    cols += [(f"f_rest_{i}", rest[:, i]) for i in range(3 * k)]
+    cols += [("opacity", np.log(op / (1 - op)))]
+    cols += [(f"scale_{i}", np.log(np.maximum(np.asarray(scale, np.float64)[:, i], 1e-12))) for i in range(3)]
+    cols += [(f"rot_{i}", np.asarray(rotation, np.float32)[:, i]) for i in range(4)]
+    data = np.empty(n, [(c, "<f4") for c, _v in cols])
+    for c, v in cols:
+        data[c] = v
+    head = "ply\nformat binary_little_endian 1.0\n" + f"element vertex {n}\n"
+    head += "".join(f"property float {c}\n" for c, _v in cols) + "end_header\n"
+    with open(path, "wb") as f:
+        f.write(head.encode("ascii"))
+        f.write(data.tobytes())

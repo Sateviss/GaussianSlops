@@ -22,6 +22,11 @@ class _NodeOp:
         tree = bpy.data.node_groups.get(self.tree) if self.tree else getattr(context.space_data, "edit_tree", None)
         if tree is None:
             return None, None
+        if self.node and engine.SEP in self.node:  # a job's key (Bakes panel): a node inside a group
+            node = engine.resolve_key(tree.name, self.node)
+            if node is not None:
+                engine.show_instance(node.id_data.name, tree.name, tuple(self.node.split(engine.SEP)[:-1]))
+            return (node.id_data if node is not None else None), node
         node = tree.nodes.get(self.node) if self.node else tree.nodes.active
         return tree, node
 
@@ -78,8 +83,7 @@ class SPLATTING_OT_cancel(_NodeOp, bpy.types.Operator):
     def execute(self, context):
         tree, node = self.get(context)
         if node is not None:
-            engine.JOBS.cancel((tree.name, node.name))
-            engine.touch()
+            engine.cancel(tree, node.name)
         return {"FINISHED"}
 
 
@@ -278,6 +282,92 @@ def add_sparse(tree, mapper: str = "SplattingGlobalMapperNode"):
     return nodes
 
 
+class SPLATTING_OT_link_viewer(bpy.types.Operator):
+    """Link the clicked node's output to the Viewer; clicking the same node again moves on to its next output
+    (Ctrl Shift click, as in Geometry Nodes and the Compositor)"""
+
+    bl_idname = "splatting.link_viewer"
+    bl_label = "Link to Viewer"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        tree = getattr(context.space_data, "edit_tree", None)
+        return tree is not None and tree.bl_idname == engine.TREE_IDNAME
+
+    def invoke(self, context, event):
+        bpy.ops.node.select(location=(event.mouse_region_x, event.mouse_region_y), deselect_all=True)
+        return self.execute(context)
+
+    def execute(self, context):
+        tree = context.space_data.edit_tree
+        node = tree.nodes.active
+        if node is None or not node.select or not engine.is_ours(node) or node.bl_idname == VIEWER:
+            return {"PASS_THROUGH"}
+        outs = [s for s in node.outputs if s.enabled and not s.hide]
+        if not outs:
+            return {"CANCELLED"}
+        viewer = active_viewer(tree, node)
+        data = _data_socket(viewer)
+        now = [engine.source_socket(l) for l in data.links]
+        k = next((i for i, s in enumerate(outs) if any(x is not None and x == s for x in now)), -1)
+        for link in list(data.links):
+            tree.links.remove(link)
+        tree.links.new(outs[(k + 1) % len(outs)], data)
+        tree["splatting_active_viewer"] = viewer.name
+        engine.touch()
+        return {"FINISHED"}
+
+
+VIEWER = "SplattingViewerNode"
+
+
+def active_viewer(tree, node):
+    """The Viewer Ctrl Shift click links to: the one used last, else one this node already feeds, else the first,
+    else a new one to the right of the node."""
+    viewers = [n for n in tree.nodes if n.bl_idname == VIEWER and not n.mute]
+    last = tree.nodes.get(tree.get("splatting_active_viewer", ""))
+    if last is not None and last in viewers:
+        return last
+    for v in viewers:
+        if any((s := engine.source_socket(l)) is not None and s.node == node for l in _data_socket(v).links):
+            return v
+    if viewers:
+        return viewers[0]
+    v = tree.nodes.new(VIEWER)
+    v.location = (node.location.x + node.width + 80, node.location.y)
+    return v
+
+
+def _data_socket(viewer):
+    return next(s for s in viewer.inputs if s.identifier == "data")
+
+
+_keymaps: list = []
+
+
+def register_keymaps():
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is None:  # background mode
+        return
+    from .nodes.groups import KEYMAP
+
+    km = kc.keymaps.new(name="Node Editor", space_type="NODE_EDITOR")
+    kmi = km.keymap_items.new(SPLATTING_OT_link_viewer.bl_idname, "LEFTMOUSE", "PRESS", ctrl=True, shift=True)
+    _keymaps.append((km, kmi))
+    for idname_, key, mods, props in KEYMAP:  # Blender's own group operators poll false in add-on trees
+        kmi = km.keymap_items.new(idname_, key, "PRESS", **mods)
+        for k, v in props.items():
+            setattr(kmi.properties, k, v)
+        _keymaps.append((km, kmi))
+
+
+def unregister_keymaps():
+    for km, kmi in _keymaps:
+        km.keymap_items.remove(kmi)
+    _keymaps.clear()
+
+
 _timer_on = False
 
 
@@ -290,4 +380,5 @@ def ensure_timer():
 
 CLASSES = [SPLATTING_OT_bake, SPLATTING_OT_free, SPLATTING_OT_cancel, SPLATTING_OT_cancel_all,
            SPLATTING_OT_clear_finished, SPLATTING_OT_open_folder, SPLATTING_OT_scan_orphans,
-           SPLATTING_OT_delete_orphans, SPLATTING_OT_refresh, SPLATTING_OT_viewer_show, SPLATTING_OT_new_tree]
+           SPLATTING_OT_delete_orphans, SPLATTING_OT_refresh, SPLATTING_OT_viewer_show, SPLATTING_OT_new_tree,
+           SPLATTING_OT_link_viewer]

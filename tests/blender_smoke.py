@@ -242,6 +242,33 @@ check(states(tree)["Pick Frames"] == "baked", "back to 2 fps / 0.6: bake reused"
 from splatting_blender.core.frames import transformed_size  # noqa: E402
 
 
+def gn_delete_where(name: str, attr: str, data_type: str, op: str, value: float, alpha: bool = False):
+    """A Geometry Nodes group that deletes the points where the named attribute (its alpha when `alpha`) compares
+    `op` to `value`: vanilla nodes only."""
+    g = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    g.is_modifier = True
+    g.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    g.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gi, go = g.nodes.new("NodeGroupInput"), g.nodes.new("NodeGroupOutput")
+    na = g.nodes.new("GeometryNodeInputNamedAttribute")
+    na.data_type = data_type
+    na.inputs["Name"].default_value = attr
+    cmp_n = g.nodes.new("FunctionNodeCompare")
+    cmp_n.data_type, cmp_n.operation = "FLOAT", op
+    if alpha:
+        sep = g.nodes.new("FunctionNodeSeparateColor")
+        g.links.new(na.outputs["Attribute"], sep.inputs[0])
+        g.links.new(sep.outputs["Alpha"], cmp_n.inputs[0])
+    else:
+        g.links.new(na.outputs["Attribute"], cmp_n.inputs[0])
+    cmp_n.inputs[1].default_value = value
+    dg = g.nodes.new("GeometryNodeDeleteGeometry")
+    g.links.new(gi.outputs[0], dg.inputs["Geometry"])
+    g.links.new(cmp_n.outputs[0], dg.inputs["Selection"])
+    g.links.new(dg.outputs[0], go.inputs[0])
+    return g
+
+
 def image_size(path):
     img = bpy.data.images.load(str(path), check_existing=False)
     size = tuple(img.size)
@@ -421,6 +448,9 @@ if s["Mapper"] == "baked":
     check(pc is not None and len(pc.data.points) == pts["n"], "point cloud has every point")
     frusta = next((o for o in objs if o and o.type == "MESH"), None)
     check(frusta is not None and len(frusta.data.vertices) == 5 * cams["n"], "one frustum per frame")
+    fa = frusta.data.attributes.get("frame") if frusta else None
+    check(fa is not None and fa.domain == "FACE" and len(frusta.data.polygons) == cams["n"]
+          and frusta.display_type == "WIRE", "frustums: one face per frame with a frame attribute (Spreadsheet rows)")
     v3 = tree.nodes.new("SplattingViewerNode")
     tree.links.new(tree.nodes["Match"].outputs["database"], v3.inputs["data"])
     label = V.refresh(v3)
@@ -463,6 +493,82 @@ if s["Mapper"] == "baked":
         want = int((e <= 1.0).sum())
         fout = r[fp.name].outputs.get("points", {})
         check(r[fp.name].state == "ready" and fout.get("n") == want, f"Filter Points keeps {fout.get('n')} of {len(e)} (want {want}): {r[fp.name].error}")
+        # The same filter with vanilla Geometry Nodes through the bridge: delete where error > 1.
+        gnn = tree.nodes.new("SplattingGeometryNodesNode")
+        gnn.node_group = gn_delete_where("Error filter", "error", "FLOAT", "GREATER_THAN", 1.0)
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], gnn.inputs["points"])
+        r = engine.results(tree)
+        check(r[gnn.name].state == "missing", f"Geometry Nodes waits for a bake: {r[gnn.name].state} {r[gnn.name].error}")
+        engine.bake(tree, gnn.name)
+        runtime.run_until_idle(120)
+        r = engine.results(tree)
+        go_ = r[gnn.name].outputs.get("points", {})
+        gz = scene3d.load_npz(go_) if go_.get("ready") else {}
+        check(r[gnn.name].state == "baked" and go_.get("n") == want and "error" in gz
+              and float(gz["error"].max()) <= 1.0 and "rgb" in gz,
+              f"Geometry Nodes bridge keeps {go_.get('n')} (want {want}): {r[gnn.name].state} {r[gnn.name].error}")
+        bpy.data.node_groups["Error filter"].nodes["Compare"].inputs[1].default_value = 2.0
+        engine.touch()
+        check(engine.results(tree)[gnn.name].state == "stale", "editing the Geometry Nodes group makes the bake stale")
+        # Muting passes the input through (Blender's internal links), as in Blender's own trees.
+        ix_m = tree.nodes.new("SplattingIndexNode")
+        tree.links.new(fp.outputs["points"], ix_m.inputs["data"])
+        n_on = len(A.load(engine.results(tree)[ix_m.name].outputs["index"])[0])
+        fp.mute = True
+        engine.touch()
+        n_off = len(A.load(engine.results(tree)[ix_m.name].outputs["index"])[0])
+        fp.mute = False
+        engine.touch()
+        check(n_on == want and n_off == len(e), f"muted Filter Points passes every point on: {n_on} → {n_off}")
+        tree.nodes.remove(ix_m)
+        # A node group: Group Input → Filter Points → Group Output, evaluated per group node with its inputs;
+        # a baked node inside (Neighbour Distance) bakes from the group node and hashes as it would outside.
+        from splatting_blender.nodes import groups as G  # noqa: E402
+
+        grp = bpy.data.node_groups.new("Points Group", engine.TREE_IDNAME)
+        grp.interface.new_socket("Points", in_out="INPUT", socket_type=fp.inputs["points"].bl_idname)
+        grp.interface.new_socket("Selection", in_out="INPUT", socket_type=fp.inputs["selection"].bl_idname)
+        grp.interface.new_socket("Points", in_out="OUTPUT", socket_type=fp.outputs["points"].bl_idname)
+        grp.interface.new_socket("Distance", in_out="OUTPUT", socket_type="SplattingSocketArray")
+        gi, go = grp.nodes.new("NodeGroupInput"), grp.nodes.new("NodeGroupOutput")
+        gfp = grp.nodes.new("SplattingFilterPointsNode")
+        gnd = grp.nodes.new("SplattingNeighbourDistanceNode")
+        grp.links.new(gi.outputs[0], gfp.inputs["points"])
+        grp.links.new(gi.outputs[1], gfp.inputs["selection"])
+        grp.links.new(gfp.outputs["points"], go.inputs[0])
+        grp.links.new(gfp.outputs["points"], gnd.inputs["points"])
+        grp.links.new(gnd.outputs["distance"], go.inputs[1])
+        gn = tree.nodes.new(engine.GROUP_IDNAME)
+        gn.node_tree = grp
+        G.sync_all()
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], gn.inputs[0])
+        tree.links.new(cmp_.outputs["value"], gn.inputs[1])
+        gn2 = tree.nodes.new(engine.GROUP_IDNAME)  # a second use, Selection unlinked: every point
+        gn2.node_tree = grp
+        G.sync_all()
+        tree.links.new(tree.nodes["Mapper"].outputs["points"], gn2.inputs[0])
+        r = engine.results(tree)
+        g_pts, g_dist = gn.outputs[0].identifier, gn.outputs[1].identifier
+        g_out, g2_out = r[gn.name].outputs.get(g_pts, {}), r[gn2.name].outputs.get(g_pts, {})
+        check([s.name for s in gn.inputs] == ["Points", "Selection"] and g_out.get("n") == want
+              and g_out.get("hash") == fout.get("hash") and g2_out.get("n") == len(e),
+              f"group instances: {g_out.get('n')} (= Filter Points outside, same hash) and {g2_out.get('n')} points: "
+              f"{r[gn.name].state} {r[gn.name].error}")
+        engine.show_instance(grp.name, tree.name, (gn.name,))
+        inner = engine.results(grp)
+        check(inner[gfp.name].outputs["points"]["n"] == want and inner[gnd.name].state == "missing"
+              and r[gn.name].state == "missing", f"inside the shown instance: {inner[gnd.name].state}, group {r[gn.name].state}")
+        queued = engine.bake(tree, gn.name)
+        runtime.run_until_idle(600)
+        r = engine.results(tree)
+        dist = r[gn.name].outputs.get(g_dist)
+        check(queued == [f"{gn.name}/{gnd.name}"] and r[gn.name].state == "baked" and dist and dist.get("ready")
+              and len(A.load(dist)[0]) == want, f"baking the group bakes inside it: {queued} {r[gn.name].state}")
+        engine.free(grp, gnd.name)
+        check(engine.results(tree)[gn.name].state == "missing", "free inside a group frees that instance's bake")
+        tree.nodes.remove(gn)
+        tree.nodes.remove(gn2)
+        bpy.data.node_groups.remove(grp)
         # A single Boolean on the Selection applies to every point; unlinked keeps all.
         fpb = tree.nodes.new("SplattingFilterPointsNode")
         tree.links.new(tree.nodes["Mapper"].outputs["points"], fpb.inputs["points"])
@@ -1067,6 +1173,29 @@ if s["Mapper"] == "baked":
                 check(r[sa.name].state == "ready" and len(op) == sp["n"] and r[fs.name].state == "ready"
                       and fso.get("n") == want_s and 0 < want_s <= sp["n"],
                       f"Filter Splats by opacity keeps {fso.get('n')} of {sp['n']} (want {want_s}): {r[fs.name].error} {r[sa.name].info}")
+                # The same with vanilla Geometry Nodes: delete where radiance:base's alpha (opacity) < 0.05.
+                gns = tree.nodes.new("SplattingGeometryNodesNode")
+                gns.data_type = "SPLATS"
+                gns.node_group = gn_delete_where("Opacity filter", "radiance:base", "FLOAT_COLOR", "LESS_THAN", 0.05,
+                                                 alpha=True)
+                tree.links.new(ts.outputs["splats"], gns.inputs["splats"])
+                engine.bake(tree, gns.name)
+                runtime.run_until_idle(120)
+                r = engine.results(tree)
+                gso = r[gns.name].outputs.get("splats", {})
+                check(r[gns.name].state == "baked" and gso.get("n") == want_s,
+                      f"Geometry Nodes bridge on splats keeps {gso.get('n')} (want {want_s}): {r[gns.name].error}")
+                # Train → Filter Splats → Train: the second run continues from the kept Gaussians.
+                ts2 = tree.nodes.new("SplattingTrainSplatsNode")
+                tree.links.new(rv.outputs["views"], ts2.inputs["views"])
+                check(engine.results(tree)[ts2.name].state == "error", "Train Splats needs Points or Splats")
+                tree.links.new(fs.outputs["splats"], ts2.inputs["splats"])
+                next(s for s in ts2.inputs if s.identifier == "steps").default_value = 300
+                engine.bake(tree, ts2.name)
+                runtime.run_until_idle(timeout=600)
+                r = engine.results(tree)
+                check(r[ts2.name].state == "baked" and f"from {want_s:,} Gaussians" in r[ts2.name].info.get("Gaussians", ""),
+                      f"Train Splats continues from Filter Splats: {r[ts2.name].state} {r[ts2.name].error} {r[ts2.name].info}")
                 nd_ = tree.nodes.new("SplattingNeighbourDistanceNode")
                 tree.links.new(fs.outputs["splats"], nd_.inputs["splats"])
                 engine.bake(tree, nd_.name)
@@ -1193,6 +1322,44 @@ if s["Mapper"] == "baked":
             check(img is not None and img.filepath.endswith(".png") and "depth_" in img.filepath
                   and len(objs) == 1 and len(objs[0].data.points) == fp.get("n"),
                   f"viewer shows a depth map ({label}) and the fused points")
+            # Volume: the same voxels as a Volume object (volume.vdb written by Blender's openvdb), back to Points,
+            # and sampled at points (a fused point lies in its own voxel; its view count comes back).
+            import numpy as np
+            from splatting_blender.core import arrays as A
+            vh = r[fuse.name].outputs.get("volume", {})
+            tree.links.new(fuse.outputs["volume"], vdp.inputs["data"])
+            V.refresh(vdp)
+            vobj = [o for o in bpy.data.objects if o.name.startswith(f"{vdp.name}: ") and o.type == "VOLUME"]
+            grids = []
+            if vobj:
+                vobj[0].data.grids.load()
+                grids = sorted(g.name for g in vobj[0].data.grids)
+            check(vh.get("n") == fp.get("n") and grids == ["color", "density", "views"],
+                  f"viewer shows the Volume: {vh.get('n')} voxels, grids {grids}")
+            v2p = tree.nodes.new("SplattingVolumeToPointsNode")
+            smp = tree.nodes.new("SplattingSampleVolumeNode")
+            smp_sparse = tree.nodes.new("SplattingSampleVolumeNode")
+            tree.links.new(fuse.outputs["volume"], v2p.inputs["volume"])
+            tree.links.new(fuse.outputs["points"], smp.inputs["points"])
+            tree.links.new(fuse.outputs["volume"], smp.inputs["volume"])
+            tree.links.new(tree.nodes["Mapper"].outputs["points"], smp_sparse.inputs["points"])
+            tree.links.new(fuse.outputs["volume"], smp_sparse.inputs["volume"])
+            r = engine.results(tree)
+            vp = r[v2p.name].outputs.get("points", {})
+            ins = r[smp.name].outputs.get("inside", {})
+            vw = r[smp.name].outputs.get("views", {})
+            ok = vp.get("n") == fp.get("n") and ins.get("ready") and vw.get("ready")
+            if ok:
+                with np.load(Path(fp["bake_dir"]) / fp["file"]) as z:
+                    stored = z["views"]
+                ok = bool(A.load(ins)[0].all()) and (A.load(vw)[0] == stored).all()
+            check(ok, f"Volume to Points {vp.get('n')} points; Sample Volume at the fused points: "
+                      f"{r[smp.name].state} {r[smp.name].error} {r[smp.name].info}")
+            check(r[smp_sparse.name].state == "ready" and r[smp_sparse.name].outputs["inside"].get("domain")
+                  == r[tree.nodes["Mapper"].name].outputs["points"].get("hash"),
+                  f"Sample Volume at the mapper's points: {r[smp_sparse.name].state} {r[smp_sparse.name].error} "
+                  f"{r[smp_sparse.name].info}")
+            tree.links.remove(next(lk for lk in tree.links if lk.from_socket == fuse.outputs["volume"] and lk.to_node == vdp))
             # Several image inputs: the same frame of each side by side, captioned.
             vsb = tree.nodes.new("SplattingViewerNode")
             tree.links.new(ud.outputs["views"], vsb.inputs["data"])

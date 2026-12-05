@@ -83,6 +83,9 @@ def test_voxel_fusion_counts_frames_not_points(tmp_path):
     views = np.concatenate([p[2] for p in parts])
     assert len(out_xyz) == 1 and views[0] == 3
     assert np.allclose(out_xyz[0], 0.0015) and (out_rgb[0] == [20, 30, 40]).all()
+    ijk = np.concatenate([p[3] for p in parts])
+    assert (ijk == [[0, 0, 0]]).all()
+    assert (D.voxel_index(D.voxel_key(np.array([[-0.015, 0.5, 2.0]]), 0.01)) == [[-2, 50, 200]]).all()
 
 
 def test_depth_picture(tmp_path):

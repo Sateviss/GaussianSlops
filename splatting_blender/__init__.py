@@ -6,7 +6,7 @@ subprocesses (`python -m splatting_worker <job.json>`) from the worker environme
 
 import bpy
 
-from . import engine, nodes, operators, prefs, runtime, sockets, tree, ui
+from . import engine, nodes, operators, prefs, runtime, sockets, thumbnails, tree, ui
 
 # Value socket variants are created while the node modules load, so collect sockets after importing them.
 # The tree type registers last: registering a node class updates every tree of that type, and a tree whose
@@ -25,12 +25,16 @@ def register():
     bpy.app.handlers.frame_change_post.append(nodes.viewer.on_frame_change)
     bpy.app.handlers.depsgraph_update_post.append(nodes.cameras.on_depsgraph_update)
     nodes.viewer.register_overlay()
+    thumbnails.register()
+    operators.register_keymaps()
     operators.ensure_timer()
 
 
 def unregister():
     engine.JOBS.cancel_all()
+    operators.unregister_keymaps()
     nodes.viewer.unregister_overlay()
+    thumbnails.unregister()
     if bpy.app.timers.is_registered(runtime.tick):
         bpy.app.timers.unregister(runtime.tick)
     for lst, fn in ((bpy.app.handlers.load_post, runtime.on_load_post),
