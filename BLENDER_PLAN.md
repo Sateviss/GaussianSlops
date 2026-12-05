@@ -388,8 +388,11 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 | Fill depth (built) | B | Depth maps (measured) + Depth maps (monocular) → Depth maps | per-frame fit of the monocular map to the measured one, fill holes. Ref: `fit_inverse_depth`, `aligned_depth`, `depth_prompt` |
 | Prompt Depth Anything (built: Prompt Depth) | B | Frames + Depth maps (hole-free prompt) → Depth maps | every frame or every N-th. Ref: `predict_prompted_depth` |
 | Merge depth | L | Depth maps… → Depth maps | priority order (e.g. own PatchMatch map first, then rendered points) |
-| Voxel fusion (built: Fuse Depth) | B | Depth maps (+ masks) + Cameras → Points, Volume | stride, voxel size, min views; spills to 32 bucket files (§9); Points = the kept voxels' mean positions, Volume = the same voxels as grids. Ref: `backproject`, `voxel_key`, `per_frame_voxels`, `spill_voxels`, `fuse_bucket` |
-| Volume to Points (built) | L | Volume → Points | Geometry Nodes' Grid to Points: one point per active voxel |
+| Voxel fusion (built: Fuse Depth) | B | Depth maps (+ masks) + Cameras → Volume | stride, voxel size, min views; spills to 32 bucket files (§9); the kept voxels with colour, view count and mean position (Volume to Points makes Points of them). Ref: `backproject`, `voxel_key`, `per_frame_voxels`, `spill_voxels`, `fuse_bucket` |
+| Volume to Points (built) | L | Volume → Points, Voxel Size | Geometry Nodes' Grid to Points: one point per active voxel; Voxel Size = the grid spacing in scene units (Points carry no voxel size) |
+| Volume Attributes (built) | L | Volume → Array ×2 | View Count, Colour per voxel (as Point / Splat Attributes) |
+| Filter Volume (built) | L | Volume + Selection → Volume | kept-voxel mask over the same file (as Filter Points); all Volume readers honour it |
+| Volume Boolean (built) | B (in Blender) | Volume 1 + Volume 2 → Volume | Mesh Boolean's Intersect / Union / Difference: Intersect and Difference test Volume 1's voxel centres in Volume 2 (any grids); Union needs one grid (same voxel size and coordinates), overlaps keep the better-seen voxel |
 | Sample Volume (built) | L | Points + Volume → Inside, View Count, Colour (Arrays on the Points) | Geometry Nodes' Sample Grid: the voxel each point falls into (Align / Scale followed); a volume as a mask without emulating it with points |
 | Free-space grid | B | Depth maps + Views → Volume grid `free` | how often a frame's ray passes through each voxel (the multi-view check during fusion). GPU ray marching (torch) |
 | Multi-view votes | B | Points + Depth maps + Cameras → Agree + See past (Arrays on the Points) | agree within `tol` (5 %), see past by > `free` (10 %) with the 3×3 nearest test. GPU. Then Compare → Filter Points (instant). Ref: `multiview_votes` |

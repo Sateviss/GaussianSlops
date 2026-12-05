@@ -412,9 +412,9 @@ def capture_counts(h: dict) -> list[tuple[str, int]]:
 
 
 def element_groups(h: dict) -> list[tuple[str, int]]:
-    """(group id, elements) in the order Arrays on this handle are grouped: Points ("all", kept points), else
-    capture_counts."""
-    if h.get("type") in ("points", "splats"):
+    """(group id, elements) in the order Arrays on this handle are grouped: Points, Splats and Volumes ("all",
+    kept elements), else capture_counts."""
+    if h.get("type") in ("points", "splats", "volume"):
         keep = keep_mask(h)
         if keep is not None:
             return [("all", int(keep.sum()))]

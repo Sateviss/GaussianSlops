@@ -7,6 +7,9 @@ and `xyz` (mean position of what fell into it). The worker writes the npz; Blend
 into `volume.vdb` next to it when the Viewer first shows it (grids `density` = 1, `views`, `color` in linear RGB),
 so the Volume object, Geometry Nodes' grid nodes and renders read the standard format. The worker venv has no
 OpenVDB build, so the .vdb is made here.
+
+Filter Volume keeps a subset as a mask over the same file (`keep`, as Filter Points does); everything here reads
+only the kept voxels.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .core import coords
+from .core import arrays, coords
 
 VDB = "volume.vdb"
 BLOCK = 64  # dense blocks copied into the sparse grid: 64³ floats = 1 MB each
@@ -26,15 +29,24 @@ def npz_path(h: dict) -> Path:
     return Path(h.get("bake_dir") or "") / h["file"]
 
 
+def keep_mask(h: dict) -> np.ndarray | None:
+    """Filter Volume's kept-voxel mask over the file (None: every voxel)."""
+    k = h.get("keep")
+    return arrays.load(k)[0].astype(bool) if k else None
+
+
 def load(h: dict) -> dict:
-    """The voxels as arrays (ijk, views, rgb, xyz) plus `keys` sorted for lookups and `order` into the rows."""
+    """The kept voxels as arrays (ijk, views, rgb, xyz) plus `keys` sorted for lookups and `order` into the rows."""
     path = npz_path(h)
-    key = (str(path), h.get("hash"))
+    key = (str(path), (h.get("keep") or {}).get("hash"))
     if key not in _cache:
         with np.load(path) as z:
             if "ijk" not in z.files:
                 raise ValueError("these voxels have no grid indices: bake Fuse Depth again")
             d = {k: z[k] for k in ("ijk", "views", "rgb", "xyz") if k in z.files}
+        keep = keep_mask(h)
+        if keep is not None:
+            d = {k: v[keep] for k, v in d.items()}
         k = pack(d["ijk"])
         d["order"] = np.argsort(k, kind="stable")
         d["keys"] = k[d["order"]]
@@ -64,6 +76,16 @@ def lookup(h: dict, xyz: np.ndarray, frame: np.ndarray) -> np.ndarray:
     return np.where(ok & (d["keys"][pos] == k), d["order"][pos], -1)
 
 
+def write(path: Path, d: dict) -> None:
+    """Voxels (ijk, views, rgb, xyz) as a voxels file."""
+    np.savez(path, **{k: d[k] for k in ("ijk", "views", "rgb", "xyz")})
+
+
+def centres(h: dict) -> np.ndarray:
+    """The kept voxels' centres in the file's coordinates ((ijk + ½) × voxel)."""
+    return (load(h)["ijk"].astype(np.float64) + 0.5) * float(h["voxel"])
+
+
 def srgb_to_linear(c: np.ndarray) -> np.ndarray:
     return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
@@ -89,7 +111,8 @@ def _fill(grid, ijk: np.ndarray, values: np.ndarray, tolerance) -> None:
 def vdb_file(h: dict) -> Path:
     """`volume.vdb` beside the voxels (written once, with Blender's bundled openvdb): grids density (1 in every
     voxel), views and color (linear RGB). Index (i, j, k) sits at the voxel's centre, (i + ½) × voxel."""
-    out = npz_path(h).with_name(VDB)
+    keep = (h.get("keep") or {}).get("hash")
+    out = npz_path(h).with_name(f"volume_{keep}.vdb" if keep else VDB)
     src = npz_path(h)
     if out.is_file() and out.stat().st_mtime >= src.stat().st_mtime:
         return out

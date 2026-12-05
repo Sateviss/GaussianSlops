@@ -494,11 +494,11 @@ def voxel_index(key: np.ndarray) -> np.ndarray:
 
 @node("fuse_depth")
 def fuse_depth(job: Job) -> dict:
-    """Metric depth maps → one point cloud: every frame's depth back-projected through its camera (depth edges
+    """Metric depth maps → one voxel grid: every frame's depth back-projected through its camera (depth edges
     dropped), one entry per voxel per frame, voxels seen by enough frames kept (mean position and colour). Frames'
     voxels spill to 32 bucket files in the bake and are merged one bucket at a time (all frames at once ran out of
-    memory in the notebooks), then removed. The kept voxels are both outputs: Points (mean positions) and a Volume
-    (their indices `ijk` on the voxel grid)."""
+    memory in the notebooks), then removed. The kept voxels are the Volume output: their indices `ijk` on the voxel
+    grid, mean positions `xyz` (Volume to Points), colours and view counts."""
     s = job.settings
     dh, vh = job.input("depth"), job.input("views")
     if dh.get("kind") != "metric":
@@ -544,16 +544,15 @@ def fuse_depth(job: Job) -> dict:
     rgb = np.concatenate([p[1] for p in parts])
     views = np.concatenate([p[2] for p in parts])
     ijk = np.concatenate([p[3] for p in parts])
-    # One file for both outputs: the Points are the voxels' mean positions, the Volume their grid (ijk × voxel).
-    np.savez(job.out_dir / "points.npz", xyz=xyz, rgb=rgb, views=views, ijk=ijk)
-    info = {"points": f"{len(xyz):,} (voxels seen by ≥ {min_views} of {len(keys):,} frames)",
+    # Volume to Points reads the same file as Points (xyz, rgb, views).
+    np.savez(job.out_dir / "voxels.npz", xyz=xyz, rgb=rgb, views=views, ijk=ijk)
+    info = {"voxels": f"{len(xyz):,} (seen by ≥ {min_views} of {len(keys):,} frames)",
             "voxel entries": f"{entries:,} ({entries * VOXEL.itemsize / 2**30:.1f} GB spilled)"}
     if len(views):
-        info["views"] = f"median {int(np.median(views))} frames per point"
-    handle = dict(type="points", file="points.npz", n=len(xyz), attributes={"views": "int"}, coords=vh.get("coords"))
-    volume = dict(type="volume", file="points.npz", n=len(xyz), voxel=voxel, grids={"views": "int", "color": "vector"},
+        info["views"] = f"median {int(np.median(views))} frames per voxel"
+    volume = dict(type="volume", file="voxels.npz", n=len(xyz), voxel=voxel, grids={"views": "int", "color": "vector"},
                   coords=vh.get("coords"))
-    return dict(outputs={"points": handle, "volume": volume}, info=info)
+    return dict(outputs={"volume": volume}, info=info)
 
 
 # ---- PatchMatch --------------------------------------------------------------------------------------

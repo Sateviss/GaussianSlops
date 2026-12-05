@@ -3,7 +3,7 @@
 Monocular Depth (Depth Anything V2: relative) and Render Points (the Points seen from each frame: measured, with
 holes) or PatchMatch (COLMAP stereo: measured, sharp, with holes) → Fill Depth (the holes filled by the relative
 maps, fitted per frame) → Prompt Depth (Prompt Depth Anything: sharp full-frame depth at the prompt's scale) → Fuse
-Depth (voxel fusion into Points). Every node works on undistorted Views. Ref: notebooks/02_depth_prior.py.
+Depth (voxel fusion into a Volume; Volume to Points for points). Every node works on undistorted Views. Ref: notebooks/02_depth_prior.py.
 """
 
 from __future__ import annotations
@@ -231,16 +231,17 @@ class SplattingPromptDepthNode(_DepthNode, bpy.types.Node):
 
 
 class SplattingFuseDepthNode(_DepthNode, bpy.types.Node):
-    """Depth maps → Points and a Volume: every frame's depth back-projected through its camera (depth edges
-    dropped), one voxel per Voxel Size cube, kept when enough frames saw it. Points = the voxels' mean positions and
-    colours; Volume = the same voxels as grids. Spills to disk, so thousands of frames fit in memory"""
+    """Depth maps → a Volume: every frame's depth back-projected through its camera (depth edges dropped), one
+    voxel per Voxel Size cube with its colour, view count and the mean position of what fell into it, kept when
+    enough frames saw it. Volume to Points turns it into Points. Spills to disk, so thousands of frames fit in
+    memory"""
 
     bl_idname = "SplattingFuseDepthNode"
     bl_label = "Fuse Depth"
     bl_icon = "STICKY_UVS_DISABLE"
 
     node_type = "fuse_depth"
-    node_version = 2  # 2: Volume output
+    node_version = 3  # 3: Volume only (Volume to Points for points); 2: Points and Volume
     inputs_def = (("depth", "Depth Maps", "depth_maps", False), ("views", "Views", "views", False))
     input_tips = {"depth": "Metric depth maps (Prompt Depth, Fill Depth or Render Points)",
                   "views": "The Views the maps were made from (cameras and colours)"}
@@ -257,11 +258,28 @@ class SplattingFuseDepthNode(_DepthNode, bpy.types.Node):
               description="Drop depth edges: |∇ log depth| per map pixel above this (foreground and background "
                           "blur together there)")),
     )
-    outputs_def = (("points", "Points", "points"), ("volume", "Volume", "volume"))
-    output_tips = {"points": "The fused points (with a views count per point: Point Attributes)",
-                   "volume": "The same voxels as a Volume (grids density, views, color): a Volume object in the "
-                             "Viewer, Sample Volume for masks, Volume to Points"}
+    outputs_def = (("volume", "Volume", "volume"),)
+    output_tips = {"volume": "The fused voxels (grids density, views, color): a Volume object in the Viewer, "
+                             "Volume to Points for Points, Sample Volume for masks"}
     required_inputs = ("depth", "views")
+
+    def sync_sockets(self):
+        # Saved with a Points output: its links now come from a Volume to Points node on the Volume.
+        old = next((s for s in self.outputs if s.identifier == "points"), None)
+        if old is not None:
+            targets = [lk.to_socket for lk in old.links]
+            self.outputs.remove(old)
+            self.add_missing_outputs()
+            if targets:
+                tree = self.id_data
+                v2p = tree.nodes.new("SplattingVolumeToPointsNode")
+                v2p.parent = self.parent
+                v2p.location = (self.location.x + self.width + 60, self.location.y - 40)
+                vol = next(s for s in self.outputs if s.identifier == "volume")
+                tree.links.new(vol, v2p.inputs[0])
+                for ts in targets:
+                    tree.links.new(v2p.outputs[0], ts)
+        super().sync_sockets()
 
     def convert_inputs(self, inputs):
         _undistorted(inputs["views"])

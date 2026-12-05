@@ -1265,9 +1265,31 @@ if s["Mapper"] == "baked":
                 m = np.load(Path(dr_["bake_dir"]) / dr_["dir"] / f"{k0}.npy").astype(np.float32)
                 ratio = float(np.median(d[d > 0]) / np.median(m[m > 0])) if (m > 0).any() and (d > 0).any() else 0.0
                 check(0.8 < ratio < 1.25, f"prompted depth at the points' scale: median ratio {ratio:.3f}")
-            fp = r[fuse.name].outputs.get("points", {})
-            check(fp.get("n", 0) > 500 and fp.get("coords", {}).get("root") == uv.get("coords", {}).get("root"),
-                  f"fuse depth: {fp.get('n')} points")
+            # Fuse Depth outputs a Volume; Volume to Points makes the fused Points of it.
+            vh = r[fuse.name].outputs.get("volume", {})
+            v2p = tree.nodes.new("SplattingVolumeToPointsNode")
+            tree.links.new(fuse.outputs["volume"], v2p.inputs["volume"])
+            r = engine.results(tree)
+            fp = r[v2p.name].outputs.get("points", {})
+            vsz = r[v2p.name].outputs.get("voxel_size", {}).get("value")
+            check(vsz is not None and abs(vsz - sk(fuse, "voxel").default_value) < 1e-6,
+                  f"Volume to Points' Voxel Size {vsz} = Fuse Depth's {sk(fuse, 'voxel').default_value}")
+            check([s.identifier for s in fuse.outputs] == ["volume"] and fp.get("n", 0) > 500
+                  and fp.get("n") == vh.get("n") and fp.get("coords", {}).get("root") == uv.get("coords", {}).get("root"),
+                  f"fuse depth: {vh.get('n')} voxels → Volume to Points {fp.get('n')} points")
+            # A saved Fuse Depth with a Points output: its links come from a new Volume to Points instead.
+            old = tree.nodes.new("SplattingFuseDepthNode")
+            ps = old.outputs.new(old.output_idname("points", []), "Points", identifier="points")
+            vold = tree.nodes.new("SplattingViewerNode")
+            tree.links.new(ps, vold.inputs["data"])
+            old.sync_sockets()
+            src = vold.inputs["data"].links[0].from_node if vold.inputs["data"].links else None
+            check([s.identifier for s in old.outputs] == ["volume"] and src is not None
+                  and src.bl_idname == "SplattingVolumeToPointsNode" and src.inputs[0].links[0].from_node == old,
+                  f"saved Fuse Depth Points output → Volume to Points ({src.bl_idname if src else None})")
+            for nd in (src, vold, old):
+                if nd is not None:
+                    tree.nodes.remove(nd)
             # PatchMatch (COLMAP binary) on every 4th frame (Filter Cameras → Undistort: its own, smaller Views)
             # → Fill Depth's Measured (a subset of the relative maps' frames) and straight into Fuse Depth.
             sc4 = tree.nodes.new("SplattingSelectCamerasNode")
@@ -1309,13 +1331,13 @@ if s["Mapper"] == "baked":
                 check(0.8 < med < 1.25 and max(len(pmo["keys"]), 1) >= 0.5 * n4,
                       f"patchmatch: {len(pmo['keys'])} of {n4} maps, depth / points median ratio {med:.3f}")
             check(r[fill2.name].outputs.get("depth", {}).get("n", 0) > 0
-                  and r[fuse2.name].outputs.get("points", {}).get("n", 0) > 50,
+                  and r[fuse2.name].outputs.get("volume", {}).get("n", 0) > 50,
                   f"patchmatch → fill {r[fill2.name].outputs.get('depth', {}).get('n')} maps, "
-                  f"→ fuse {r[fuse2.name].outputs.get('points', {}).get('n')} points")
+                  f"→ fuse {r[fuse2.name].outputs.get('volume', {}).get('n')} voxels")
 
             vdp = tree.nodes.new("SplattingViewerNode")
             tree.links.new(pd.outputs["depth"], vdp.inputs["data"])
-            tree.links.new(fuse.outputs["points"], vdp.inputs["data"])
+            tree.links.new(v2p.outputs["points"], vdp.inputs["data"])
             label = V.refresh(vdp)
             img = bpy.data.images.get("Splatting Viewer")
             objs = [o for o in bpy.data.objects if o.name.startswith(f"{vdp.name}: ") and o.type == "POINTCLOUD"]
@@ -1326,7 +1348,6 @@ if s["Mapper"] == "baked":
             # and sampled at points (a fused point lies in its own voxel; its view count comes back).
             import numpy as np
             from splatting_blender.core import arrays as A
-            vh = r[fuse.name].outputs.get("volume", {})
             tree.links.new(fuse.outputs["volume"], vdp.inputs["data"])
             V.refresh(vdp)
             vobj = [o for o in bpy.data.objects if o.name.startswith(f"{vdp.name}: ") and o.type == "VOLUME"]
@@ -1336,11 +1357,9 @@ if s["Mapper"] == "baked":
                 grids = sorted(g.name for g in vobj[0].data.grids)
             check(vh.get("n") == fp.get("n") and grids == ["color", "density", "views"],
                   f"viewer shows the Volume: {vh.get('n')} voxels, grids {grids}")
-            v2p = tree.nodes.new("SplattingVolumeToPointsNode")
             smp = tree.nodes.new("SplattingSampleVolumeNode")
             smp_sparse = tree.nodes.new("SplattingSampleVolumeNode")
-            tree.links.new(fuse.outputs["volume"], v2p.inputs["volume"])
-            tree.links.new(fuse.outputs["points"], smp.inputs["points"])
+            tree.links.new(v2p.outputs["points"], smp.inputs["points"])
             tree.links.new(fuse.outputs["volume"], smp.inputs["volume"])
             tree.links.new(tree.nodes["Mapper"].outputs["points"], smp_sparse.inputs["points"])
             tree.links.new(fuse.outputs["volume"], smp_sparse.inputs["volume"])
@@ -1348,7 +1367,7 @@ if s["Mapper"] == "baked":
             vp = r[v2p.name].outputs.get("points", {})
             ins = r[smp.name].outputs.get("inside", {})
             vw = r[smp.name].outputs.get("views", {})
-            ok = vp.get("n") == fp.get("n") and ins.get("ready") and vw.get("ready")
+            ok = vp.get("n") == vh.get("n") and ins.get("ready") and vw.get("ready")
             if ok:
                 with np.load(Path(fp["bake_dir"]) / fp["file"]) as z:
                     stored = z["views"]
@@ -1360,6 +1379,55 @@ if s["Mapper"] == "baked":
                   f"Sample Volume at the mapper's points: {r[smp_sparse.name].state} {r[smp_sparse.name].error} "
                   f"{r[smp_sparse.name].info}")
             tree.links.remove(next(lk for lk in tree.links if lk.from_socket == fuse.outputs["volume"] and lk.to_node == vdp))
+            # Volume Attributes → Compare → Filter Volume (a kept-voxel mask) → Volume to Points, Sample Volume and the
+            # Viewer follow it; Volume Boolean: Difference + Intersect = Volume 1, Union with itself = itself.
+            va = tree.nodes.new("SplattingVolumeAttributesNode")
+            tree.links.new(fuse.outputs["volume"], va.inputs["volume"])
+            vcmp = tree.nodes.new("SplattingCompareNode")
+            vcmp.operation = "GREATER_THAN"
+            tree.links.new(va.outputs["views"], next(s for s in vcmp.inputs if s.identifier == "a"))
+            r = engine.results(tree)
+            vviews = A.load(r[va.name].outputs["views"])[0]
+            thr = float(np.median(vviews))
+            next(s for s in vcmp.inputs if s.identifier == "b").default_value = thr
+            fv = tree.nodes.new("SplattingFilterVolumeNode")
+            tree.links.new(fuse.outputs["volume"], fv.inputs["volume"])
+            tree.links.new(vcmp.outputs["value"], fv.inputs["selection"])
+            fv2p = tree.nodes.new("SplattingVolumeToPointsNode")
+            tree.links.new(fv.outputs["volume"], fv2p.inputs["volume"])
+            fsmp = tree.nodes.new("SplattingSampleVolumeNode")
+            tree.links.new(v2p.outputs["points"], fsmp.inputs["points"])
+            tree.links.new(fv.outputs["volume"], fsmp.inputs["volume"])
+            r = engine.results(tree)
+            want = int((vviews > thr).sum())
+            fvn = r[fv.name].outputs.get("volume", {}).get("n")
+            fpn = r[fv2p.name].outputs.get("points", {}).get("n")
+            fins = A.load(r[fsmp.name].outputs["inside"])[0] if r[fsmp.name].state == "ready" else None
+            check(0 < want < len(vviews) and fvn == fpn == want and fins is not None
+                  and (fins == (vviews > thr)).all(),
+                  f"Filter Volume View Count > {thr:g}: {fvn} of {len(vviews)} voxels (want {want}); "
+                  f"Volume to Points {fpn}; Sample Volume inside {None if fins is None else int(fins.sum())}")
+            tree.links.new(fv.outputs["volume"], vdp.inputs["data"])
+            V.refresh(vdp)
+            fobj = [o for o in bpy.data.objects if o.name.startswith(f"{vdp.name}: ") and o.type == "VOLUME"]
+            check(bool(fobj) and "volume_keep_" in fobj[0].data.filepath,
+                  f"viewer shows the filtered Volume ({fobj[0].data.filepath if fobj else None})")
+            tree.links.remove(next(lk for lk in tree.links if lk.from_socket == fv.outputs["volume"] and lk.to_node == vdp))
+            bools = {}
+            for op in ("DIFFERENCE", "INTERSECT", "UNION"):
+                vb = tree.nodes.new("SplattingVolumeBooleanNode")
+                vb.operation = op
+                tree.links.new(fuse.outputs["volume"], vb.inputs["volume_1"])
+                tree.links.new((fv if op != "UNION" else fuse).outputs["volume"], vb.inputs["volume_2"])
+                engine.bake(tree, vb.name)
+                bools[op] = vb
+            runtime.run_until_idle(timeout=600)
+            r = engine.results(tree)
+            bn = {op: r[vb.name].outputs.get("volume", {}).get("n") for op, vb in bools.items()}
+            check(all(r[vb.name].state == "baked" for vb in bools.values())
+                  and bn["INTERSECT"] == want and bn["DIFFERENCE"] == len(vviews) - want and bn["UNION"] == len(vviews),
+                  f"Volume Boolean {bn} of {len(vviews)} voxels, {want} filtered: "
+                  + "; ".join(f"{op} {r[vb.name].state} {r[vb.name].error}" for op, vb in bools.items()))
             # Several image inputs: the same frame of each side by side, captioned.
             vsb = tree.nodes.new("SplattingViewerNode")
             tree.links.new(ud.outputs["views"], vsb.inputs["data"])
