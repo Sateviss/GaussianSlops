@@ -138,7 +138,8 @@ def _make_value_socket(kind: str, name: str, opts: dict, array: bool = False):
         return colour
 
     return type(name, (bpy.types.NodeSocket,), {
-        "bl_idname": name, "bl_label": label, "link_type": kind, "accepts_array": array, "draw": draw,
+        # The Array-taking variant has its own name in the group interface's socket type menu.
+        "bl_idname": name, "bl_label": f"{label} or Array" if array and not opts else label, "link_type": kind, "accepts_array": array, "draw": draw,
         "draw_color_simple": draw_color_simple,
         "__annotations__": {"default_value": _value_prop(kind, opts)},
     })
@@ -161,6 +162,23 @@ def value_socket(kind: str, array: bool = False, owner: str = "", **opts) -> str
 for _k in VALUE_TYPES:
     value_socket(_k)
     value_socket(_k, array=True)
+
+
+def interface_type(socket_idname: str) -> str:
+    """Socket type for a group's input/output: the plain type, or the Array-taking variant of a value type (a
+    parameter's own range stays on its node). Anything else becomes Any."""
+    t = link_type_of(socket_idname)
+    if t is None:
+        return idname("any")
+    if t in VALUE_TYPES:
+        return value_socket(t, array=accepts_array(socket_idname))
+    return idname(t)
+
+
+def interface_types() -> set[str]:
+    """What a group interface may hold (the tree's socket type menu): every link type and the Array-taking value
+    variants, not each parameter's own value socket, nor Blender's built-in sockets."""
+    return {idname(t) for t in LINK_TYPES} | {value_socket(k, array=True) for k in VALUE_TYPES}
 
 
 def _make_socket(link_type: str):

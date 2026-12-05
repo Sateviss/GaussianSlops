@@ -11,7 +11,7 @@ import bpy
 from mathutils import Vector
 
 from .. import engine
-from ..sockets import link_type_of, shape_for
+from ..sockets import interface_type, shape_for
 from .base import SplattingNode, state_color  # noqa: F401 - state_color: the timer colours groups too
 
 IO = ("NodeGroupInput", "NodeGroupOutput")
@@ -60,15 +60,28 @@ class SplattingGroupNode(SplattingNode, bpy.types.NodeCustomGroup):
     def sync_sockets(self):
         """The group's inputs and outputs from its tree's interface (links kept where the socket stays)."""
         wi, wo = self.want()
+        tree = self.id_data
         for socks, want in ((self.inputs, wi), (self.outputs, wo)):
             keep = {(w[0], w[1]) for w in want}
+            retyped = {}  # identifier → (links' far ends, value): a socket whose type changed keeps both
             for s in [s for s in socks if (s.identifier, s.bl_idname) not in keep]:
+                ends = [l.to_socket if s.is_output else l.from_socket for l in s.links]
+                v = getattr(s, "default_value", None)
+                retyped[s.identifier] = (ends, tuple(v) if hasattr(v, "__len__") else v)  # a copy: s goes now
                 socks.remove(s)
             for k, (ident, idn, name, tip) in enumerate(want):
                 s = next((x for x in socks if x.identifier == ident), None)
                 if s is None:
                     s = socks.new(idn, name, identifier=ident)
                     s.display_shape = shape_for(idn)
+                    ends, value = retyped.get(ident, ((), None))
+                    for e in ends:
+                        tree.links.new(s, e) if s.is_output else tree.links.new(e, s)
+                    if value is not None and hasattr(s, "default_value"):
+                        try:
+                            s.default_value = value
+                        except (TypeError, ValueError):
+                            pass
                 i = list(socks).index(s)
                 if i != k:
                     socks.move(i, k)
@@ -269,8 +282,8 @@ class SPLATTING_OT_group_make(_GroupOp, bpy.types.Operator):
 
 
 def _iface_type(sock) -> str:
-    """Socket type for a group interface item: the socket's own type (value sockets keep their range)."""
-    return sock.bl_idname if link_type_of(sock.bl_idname) else "SplattingSocketAny"
+    """Socket type for a group interface item (sockets.interface_type)."""
+    return interface_type(sock.bl_idname)
 
 
 def _by_id(socks, identifier):

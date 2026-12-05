@@ -3,7 +3,7 @@
 import bpy
 
 from . import engine
-from .sockets import compatible
+from .sockets import compatible, interface_type, interface_types
 
 
 class SplattingTree(bpy.types.NodeTree):
@@ -12,6 +12,11 @@ class SplattingTree(bpy.types.NodeTree):
     bl_idname = engine.TREE_IDNAME
     bl_label = "Splatting"
     bl_icon = "OUTLINER_DATA_POINTCLOUD"
+
+    @classmethod
+    def valid_socket_type(cls, idname):
+        """The group interface's socket type menu: our link types only (sockets.interface_types)."""
+        return idname in interface_types()
 
     def interface_update(self, context):
         """The group's inputs/outputs changed (N panel, Group tab): every group node using it follows."""
