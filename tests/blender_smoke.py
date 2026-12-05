@@ -1562,6 +1562,23 @@ st.sync_sockets()
 pct = st.inputs["Percentile"]
 check(pct.bl_idname == "NodeSocketFloatPercentage" and abs(pct.default_value - 42.0) < 1e-6,
       f"legacy Percentile socket migrates: {pct.bl_idname} = {pct.default_value}")
+# A legacy socket that was never edited reads the parameter's default (Blender stores only changed values), and
+# a hidden one (Math's unused C) stays hidden, so neither changes the node's hash.
+st.inputs.remove(pct)
+st.inputs.new("SplattingSocketFloat_array_statistic_percentile", "Percentile", identifier="percentile")
+st.sync_sockets()
+pct = st.inputs["Percentile"]
+check(abs(pct.default_value - 99.0) < 1e-6, f"unedited legacy Percentile migrates as the default: {pct.default_value}")
+mth = tree.nodes.new("SplattingMathNode")
+c_old = next(s for s in mth.inputs if s.identifier == "c")
+h_before, was = engine.results(tree)[mth.name].hash, c_old.enabled
+mth.inputs.remove(c_old)
+legacy_c = mth.inputs.new("SplattingSocketFloat_math_c", "C", identifier="c")
+legacy_c.enabled = was
+mth.sync_sockets()
+check(not was and not next(s for s in mth.inputs if s.identifier == "c").enabled
+      and engine.results(tree)[mth.name].hash == h_before, "a hidden legacy socket stays hidden, hash unchanged")
+tree.nodes.remove(mth)
 check(st.outputs[0].display_shape == "DIAMOND_DOT", f"Array-carrying output shape {st.outputs[0].display_shape}")
 grp = bpy.data.node_groups.new("Menu Check", engine.TREE_IDNAME)
 ok_types = [t for t in ("NodeSocketFloat", "NodeSocketInt", "NodeSocketBool", "NodeSocketVector", "NodeSocketColor",

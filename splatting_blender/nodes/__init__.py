@@ -6,4 +6,4 @@ CLASSES = [*inputs.CLASSES, *frames.CLASSES, *sfm.CLASSES, *cameras.CLASSES, *po
 # The add-on's own per-parameter value sockets of saved trees stay readable (sockets.legacy_socket).
 for _cls in CLASSES:
     for _ident, _label, _kind, _opts in getattr(_cls, "params_def", ()):
-        legacy_socket(_kind, owner=f"{_cls.node_type}_{_ident}")
+        legacy_socket(_kind, owner=f"{_cls.node_type}_{_ident}", default=_opts.get("default"))

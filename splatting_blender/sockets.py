@@ -156,13 +156,14 @@ def retype(socks, sock, socket_idname: str):
     """Replace a socket by one of another type in its place, keeping its links, name, tooltip and value."""
     tree = sock.id_data
     ident, name, tip, out = sock.identifier, sock.name, sock.description, sock.is_output
-    multi = sock.is_multi_input
+    multi, enabled, hide = sock.is_multi_input, sock.enabled, sock.hide  # enabled: nodes hide unused inputs
     ends = [l.to_socket if out else l.from_socket for l in sock.links]
     value, k = get_value(sock), list(socks).index(sock)
     socks.remove(sock)
     new = (socks.new(socket_idname, name, identifier=ident) if out
            else socks.new(socket_idname, name, identifier=ident, use_multi_input=multi))
     new.description = tip
+    new.enabled, new.hide = enabled, hide
     socks.move(len(socks) - 1, k)
     set_value(new, value)
     for e in ends:
@@ -223,13 +224,18 @@ CLASSES = [_make_socket(t) for t in LINK_TYPES if t not in VALUE_TYPES]
 LEGACY_CLASSES: dict[str, type] = {}
 
 
-def legacy_socket(kind: str, owner: str = "", array: bool = False) -> None:
+def legacy_socket(kind: str, owner: str = "", array: bool = False, default=None) -> None:
+    """`default`: the parameter's default, which a saved socket that was never edited reads (Blender stores
+    only changed values), so it must match what the class had."""
     name = "SplattingSocket" + {"float": "Float", "int": "Int", "bool": "Bool", "vector": "Vector"}[kind] + (
         f"_{owner}" if owner else "_array" if array else "")
     if name in LEGACY_CLASSES:
         return
+    o = dict(name="Value", update=_touch)
+    if default is not None:
+        o["default"] = default
     prop = {"float": bpy.props.FloatProperty, "int": bpy.props.IntProperty, "bool": bpy.props.BoolProperty,
-            "vector": lambda **o: bpy.props.FloatVectorProperty(size=3, **o)}[kind](name="Value", update=_touch)
+            "vector": lambda **o: bpy.props.FloatVectorProperty(size=3, **o)}[kind](**o)
     LEGACY_CLASSES[name] = type(name, (bpy.types.NodeSocket,), {
         "bl_idname": name, "bl_label": "Value",
         "draw": lambda self, context, layout, node, text: layout.label(text=text),
