@@ -287,5 +287,47 @@ class SplattingFuseDepthNode(_DepthNode, bpy.types.Node):
         return inputs
 
 
+class SplattingMultiviewVotesNode(_DepthNode, bpy.types.Node):
+    """Every frame's depth map votes on every voxel (or point): full where its surface is, empty where it sees past
+    it. Arrays on the Volume (or Points): Full, Empty and Empty Share. Empty Share → Compare → Filter Volume cuts
+    out what most frames see through, such as blobs that fusion grew around thin objects"""
+
+    bl_idname = "SplattingMultiviewVotesNode"
+    bl_label = "Multi-view Votes"
+    bl_icon = "CON_CAMERASOLVER"
+
+    node_type = "multiview_votes"
+    node_version = 1
+    gpu = True
+    inputs_def = (("volume", "Volume", "volume", False), ("points", "Points", "points", False),
+                  ("depth", "Depth Maps", "depth_maps", False), ("views", "Views", "views", False))
+    input_tips = {"volume": "The Volume to score (Fuse Depth; link this or Points)",
+                  "points": "The Points to score (link this or a Volume)",
+                  "depth": "Metric depth maps (Prompt Depth, Fill Depth or Render Points)",
+                  "views": "The Views the maps were made from (their cameras)"}
+    params_def = (
+        ("tolerance", "Tolerance", "float",
+         dict(default=0.05, min=0.001, soft_max=0.3, precision=3, subtype="FACTOR",
+              description="A frame votes full when its depth is within this share of the voxel's distance")),
+        ("free", "Free Margin", "float",
+         dict(default=0.1, min=0.001, soft_max=0.5, precision=3, subtype="FACTOR",
+              description="A frame votes empty when even the nearest depth in the 3×3 pixels around is farther "
+                          "than the voxel by this share (the 3×3 spares foreground edges)")),
+    )
+    outputs_def = (("full", "Full", "array"), ("empty", "Empty", "array"), ("share", "Empty Share", "array"))
+    output_tips = {"full": "How many frames put their surface at the voxel or point",
+                   "empty": "How many frames see past it (their ray passes through it)",
+                   "share": "Empty ÷ (Full + Empty), 0..1 (0 without votes); e.g. ≤ 0.3 keeps what most frames "
+                            "see as solid"}
+    required_inputs = ("depth", "views")
+
+    def convert_inputs(self, inputs):
+        if sum(1 for k in ("volume", "points") if inputs.get(k)) != 1:
+            raise NodeError("link a Volume or Points (one of them)")
+        _undistorted(inputs["views"])
+        _kind(inputs["depth"], "metric", "Multi-view Votes")
+        return inputs
+
+
 CLASSES = [SplattingMonocularDepthNode, SplattingRenderPointsNode, SplattingPatchMatchNode, SplattingFillDepthNode,
-           SplattingPromptDepthNode, SplattingFuseDepthNode]
+           SplattingPromptDepthNode, SplattingFuseDepthNode, SplattingMultiviewVotesNode]

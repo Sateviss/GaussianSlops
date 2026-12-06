@@ -132,3 +132,32 @@ def test_merge_points(tmp_path):
     assert list(d["source"]) == [0, 0, 1, 1] and (d["rgb"][2:] == 20).all()
     assert np.allclose(d["error"][:2], [0.5, 1.5]) and np.isnan(d["error"][2:]).all()
     assert list(d["views"]) == [2, 4, 0, 0] and "track" not in d
+
+
+def test_votes_full_on_the_surface_empty_in_front_none_behind():
+    cam = camera()
+    depth = plane_depth(cam, 2.0)
+    depth[:, :8] = 0  # no data on the left: no votes there
+    xyz = torch.tensor([[0.0, 0.0, 2.02],  # on the surface (1 % off)
+                        [0.0, 0.0, 1.0],  # in front: the frame sees past it
+                        [0.0, 0.0, 3.0],  # behind the surface: hidden
+                        [-1.5, 0.0, 2.0],  # projects into the no-data columns
+                        [0.0, 0.0, -1.0]])  # behind the camera
+    full = torch.zeros(len(xyz), dtype=torch.int32)
+    empty = torch.zeros_like(full)
+    for _ in range(3):
+        D.frame_votes(xyz, cam, depth, full, empty, tol=0.05, free=0.1)
+    assert full.tolist() == [3, 0, 0, 0, 0]
+    assert empty.tolist() == [0, 3, 0, 0, 0]
+
+
+def test_votes_spare_a_foreground_edge():
+    cam = camera()
+    depth = plane_depth(cam, 4.0)
+    depth[:, :32] = 1.0  # a near surface on the left half, its edge at column 32
+    full = torch.zeros(1, dtype=torch.int32)
+    empty = torch.zeros_like(full)
+    u = 32.5  # the first background column: the 3×3 nearest depth there is the foreground's
+    xyz = torch.tensor([[(u - 32) / 50.0 * 1.0, 0.0, 1.0]])
+    D.frame_votes(xyz, cam, depth, full, empty, tol=0.05, free=0.1)
+    assert empty.item() == 0

@@ -145,7 +145,7 @@ MENU = [
                                        "SplattingFilterPointsNode", "SplattingSetPointColourNode"]),
     ("Dense", "SplattingDenseMenu", ["SplattingUndistortNode", "SplattingPatchMatchNode", "SplattingRenderPointsNode",
                                      "SplattingMonocularDepthNode", "SplattingFillDepthNode", "SplattingPromptDepthNode",
-                                     "SplattingFuseDepthNode"]),
+                                     "SplattingFuseDepthNode", "SplattingMultiviewVotesNode"]),
     ("Volume", "SplattingVolumeMenu", ["SplattingVolumeToPointsNode", "SplattingVolumeAttributesNode",
                                           "SplattingFilterVolumeNode", "SplattingSampleVolumeNode",
                                           "SplattingVolumeBooleanNode"]),

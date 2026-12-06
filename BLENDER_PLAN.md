@@ -396,7 +396,7 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 | Volume Boolean (built) | B (in Blender) | Volume 1 + Volume 2 → Volume | Mesh Boolean's Intersect / Union / Difference: Intersect and Difference test Volume 1's voxel centres in Volume 2 (any grids); Union needs one grid (same voxel size and coordinates), overlaps keep the better-seen voxel |
 | Sample Volume (built) | L | Points + Volume → Inside, View Count, Colour (Arrays on the Points) | Geometry Nodes' Sample Grid: the voxel each point falls into (Align / Scale followed); a volume as a mask without emulating it with points |
 | Free-space grid | B | Depth maps + Views → Volume grid `free` | how often a frame's ray passes through each voxel (the multi-view check during fusion). GPU ray marching (torch) |
-| Multi-view votes | B | Points + Depth maps + Cameras → Agree + See past (Arrays on the Points) | agree within `tol` (5 %), see past by > `free` (10 %) with the 3×3 nearest test. GPU. Then Compare → Filter Points (instant). Ref: `multiview_votes` |
+| Multi-view Votes (built) | B | Volume or Points + Depth maps + Views → Full, Empty, Empty Share (Arrays on the input) | full within Tolerance (5 %), empty past Free Margin (10 %) with the 3×3 nearest test; voxels vote at their mean position. GPU. Then Compare → Filter Volume / Filter Points (instant). Ref: `multiview_votes` |
 | Join, Points type (built, baked: it writes one points file) | B | Points (any number) → Points + Source (int Array) | union; Source = which input each point came from. The same Join node joins Frames and Cameras (one model: the frames any input keeps) instantly |
 
 ### Splats

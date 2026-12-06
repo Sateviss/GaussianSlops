@@ -1276,6 +1276,39 @@ if s["Mapper"] == "baked":
             check([s.identifier for s in fuse.outputs] == ["volume"] and fp.get("n", 0) > 500
                   and fp.get("n") == vh.get("n") and fp.get("coords", {}).get("root") == uv.get("coords", {}).get("root"),
                   f"fuse depth: {vh.get('n')} voxels → Volume to Points {fp.get('n')} points")
+            # Multi-view Votes on the fused Volume (the maps it was fused from): Empty Share ≤ 0.3 → Filter Volume.
+            import numpy as np
+            from splatting_blender.core import arrays as A
+
+            mv = tree.nodes.new("SplattingMultiviewVotesNode")
+            tree.links.new(fuse.outputs["volume"], mv.inputs["volume"])
+            tree.links.new(pd.outputs["depth"], mv.inputs["depth"])
+            tree.links.new(ud.outputs["views"], mv.inputs["views"])
+            engine.bake(tree, mv.name)
+            runtime.run_until_idle(timeout=900)
+            r = engine.results(tree)
+            check(r[mv.name].state == "baked", f"Multi-view Votes: {r[mv.name].state} {r[mv.name].error}")
+            if r[mv.name].state == "baked":
+                full_ = A.load(r[mv.name].outputs["full"])[0]
+                share_ = A.load(r[mv.name].outputs["share"])[0]
+                check(len(share_) == vh.get("n") and np.median(full_) >= sk(fuse, "min_views").default_value * 0.5
+                      and float(np.median(share_)) < 0.3,
+                      f"votes on {len(share_)} of {vh.get('n')} voxels: median full {np.median(full_)}, "
+                      f"median empty share {np.median(share_):.2f} ({r[mv.name].info})")
+                mvc = tree.nodes.new("SplattingCompareNode")
+                mvc.operation = "LESS_EQUAL"
+                tree.links.new(mv.outputs["share"], sk(mvc, "a"))
+                sk(mvc, "b").default_value = 0.3
+                mvf = tree.nodes.new("SplattingFilterVolumeNode")
+                tree.links.new(fuse.outputs["volume"], mvf.inputs["volume"])
+                tree.links.new(mvc.outputs["value"], mvf.inputs["selection"])
+                r = engine.results(tree)
+                nk = r[mvf.name].outputs.get("volume", {}).get("n") or 0
+                check(r[mvf.name].state == "ready" and nk == int((share_ <= 0.3).sum()),
+                      f"Empty Share ≤ 0.3 keeps {nk} of {len(share_)} voxels: {r[mvf.name].error}")
+                for x in (mvc, mvf):
+                    tree.nodes.remove(x)
+            tree.nodes.remove(mv)
             # A saved Fuse Depth with a Points output: its links come from a new Volume to Points instead.
             old = tree.nodes.new("SplattingFuseDepthNode")
             ps = old.outputs.new(old.output_idname("points", []), "Points", identifier="points")

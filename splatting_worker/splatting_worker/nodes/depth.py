@@ -1,5 +1,5 @@
 """Depth maps from AI models, points rendered into frames, and depth fused back into points (BLENDER_PLAN.md §7
-Dense geometry): Monocular Depth, Render Points, Fill Depth, Prompt Depth, Fuse Depth.
+Dense geometry): Monocular Depth, Render Points, Fill Depth, Prompt Depth, Fuse Depth, Multi-view Votes.
 
 A Depth Maps handle: `depth/<capture>/<frame stem>.npy` per frame (float16, one channel, 0 = no data), keyed by
 `<capture>/<frame stem>` like the Views' frames, plus `kind`: "relative" (Depth Anything V2: inverse depth up to
@@ -9,7 +9,7 @@ to the map's size.
 
 Ref: notebooks/02_depth_prior.py (`predict_disparity`, `fit_inverse_depth`, `aligned_depth`, `cloud_depth`,
 `average_down`, `depth_prompt`, `predict_prompted_depth`, `backproject`, `voxel_key`, `per_frame_voxels`,
-`spill_voxels`, `fuse_bucket`).
+`spill_voxels`, `fuse_bucket`, `multiview_votes`).
 """
 
 from __future__ import annotations
@@ -553,6 +553,95 @@ def fuse_depth(job: Job) -> dict:
     volume = dict(type="volume", file="voxels.npz", n=len(xyz), voxel=voxel, grids={"views": "int", "color": "vector"},
                   coords=vh.get("coords"))
     return dict(outputs={"volume": volume}, info=info)
+
+
+# ---- Multi-view Votes --------------------------------------------------------------------------------
+
+def frame_votes(xyz, cam: dict, depth: np.ndarray, full, empty, tol: float, free: float,
+                chunk: int = 1 << 23) -> None:
+    """Adds one frame's votes to `full` / `empty` (int32 per point, torch, on the points' device). A point
+    projected into the frame is full when the frame's depth at that pixel is within `tol` (relative) of the
+    point's depth; empty when even the nearest depth in the 3×3 pixels around is more than `free` (relative)
+    farther, so the frame's ray passes through it (the 3×3 spares points on a foreground edge that land next to
+    the silhouette). Depth 0 = no data: no vote; points behind the surface or off the frame get none either.
+    The map may be at any size (the camera is scaled to it). Notebook 02 `multiview_votes`."""
+    import torch
+
+    h, w = depth.shape
+    d = torch.from_numpy(depth).to(xyz.device)
+    near = -torch.nn.functional.max_pool2d(-torch.where(d > 0, d, torch.inf)[None, None], 3, 1, 1)[0, 0]
+    fx, fy, cx, cy = scaled_K(cam, (w, h))
+    Rt = torch.as_tensor(cam["R"].T, dtype=xyz.dtype, device=xyz.device)  # camera from world
+    C = torch.as_tensor(cam["C"], dtype=xyz.dtype, device=xyz.device)
+    for s in range(0, len(xyz), chunk):
+        pc = (xyz[s:s + chunk] - C) @ Rt.T
+        z = pc[:, 2]
+        u = fx * pc[:, 0] / z.clamp(min=1e-6) + cx
+        v = fy * pc[:, 1] / z.clamp(min=1e-6) + cy
+        idx = ((z > 1e-6) & (u >= 0) & (u < w) & (v >= 0) & (v < h)).nonzero().squeeze(1)
+        z, ui, vi = z[idx], u[idx].long(), v[idx].long()
+        dm, dn = d[vi, ui], near[vi, ui]
+        full.index_add_(0, idx + s, ((dm > 0) & ((z - dm).abs() < tol * dm)).int())
+        empty.index_add_(0, idx + s, (torch.isfinite(dn) & (z < dn * (1 - free))).int())
+
+
+@node("multiview_votes")
+def multiview_votes(job: Job) -> dict:
+    """Every frame's depth map votes on every point (or voxel: its mean position): full (the frame's surface is
+    there) or empty (the frame sees past it). Arrays on the input: Full, Empty and Empty Share = empty / (full +
+    empty), 0 without votes. Compare → Filter Volume / Filter Points removes what most frames see through."""
+    import torch
+
+    s = job.settings
+    ph = job.input("volume", required=False) or job.input("points", required=False)
+    dh, vh = job.input("depth"), job.input("views")
+    if not ph:
+        raise JobError("link a Volume or Points")
+    if dh.get("kind") != "metric":
+        raise JobError("Multi-view Votes needs metric depth (Render Points, Fill Depth, Prompt Depth), not relative")
+    proot, vroot = ((h.get("coords") or {}).get("root") for h in (ph, vh))
+    if proot and vroot and proot != vroot:
+        raise JobError("the Points/Volume and the Views come from different models")
+    cams, maps = view_cameras(vh), depth_files(dh)
+    keys = sorted(set(cams) & set(maps))
+    if not keys:
+        raise JobError("the depth maps' frames aren't in these Views: link the Views they were made from")
+    tol, free = float(s.get("tolerance", 0.05)), float(s.get("free", 0.1))
+    with np.load(Path(ph["bake_dir"]) / ph["file"]) as z:
+        xyz = z["xyz"].astype(np.float64)
+    keep = points_keep(ph)
+    if keep is not None:
+        xyz = xyz[keep]
+    m = np.linalg.inv(coords_matrix(vh)) @ coords_matrix(ph)  # the points' file coordinates → the cameras'
+    xyz = xyz @ m[:3, :3].T + m[:3, 3]
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    pts = torch.from_numpy(xyz.astype(np.float32)).to(dev)
+    full = torch.zeros(len(pts), dtype=torch.int32, device=dev)
+    empty = torch.zeros_like(full)
+    noun = "voxels" if ph.get("type") == "volume" else "points"
+    with ThreadPoolExecutor(int(job.perf.get("loader_threads", 4) or 4)) as pool:
+        for i, d in enumerate(pool.map(lambda k: read_depth(maps[k]), keys)):  # map reads ahead in order
+            frame_votes(pts, cams[keys[i]], d, full, empty, tol, free)
+            if i % 20 == 0 or i + 1 == len(keys):
+                job.progress.set(fraction=(i + 1) / len(keys),
+                                 message=f"frame {i + 1:,} of {len(keys):,} voting on {len(pts):,} {noun}")
+    full, empty = full.cpu().numpy(), empty.cpu().numpy()
+    votes = full + empty
+    share = np.where(votes > 0, empty / np.maximum(votes, 1), 0.0).astype(np.float32)
+    np.savez(job.out_dir / "votes.npz", full=full, empty=empty, share=share)
+    info = {noun: f"{len(share):,} · {len(keys):,} frames voting"}
+    if len(share):
+        info["empty share"] = (f"median {np.median(share):.0%} · > 25 %: {(share > 0.25).mean():.1%} · "
+                               f"> 50 %: {(share > 0.5).mean():.1%} of the {noun}")
+        info["no votes"] = f"{(votes == 0).mean():.1%} of the {noun}"
+    outs = {k: dict(type="array", domain=ph["hash"], dtype=dt, groups=[dict(id="all", n=len(share),
+                                                                           file="votes.npz", key=k)])
+            for k, dt in (("full", "int"), ("empty", "int"), ("share", "float"))}
+    return dict(outputs=outs, info=info)
+
+
+def coords_matrix(h: dict) -> np.ndarray:
+    return np.asarray((h.get("coords") or {}).get("matrix", np.eye(4)), np.float64)
 
 
 # ---- PatchMatch --------------------------------------------------------------------------------------
