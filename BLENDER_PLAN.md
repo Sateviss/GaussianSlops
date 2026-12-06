@@ -168,6 +168,7 @@ Blender 5.3 (add-on, pure bpy, no heavy deps)          Worker Python env (prefer
 | Training set | frames + cameras + masks + held-out split | |
 | Splats | Gaussian parameters (PLY / checkpoint) + coordinate frame | |
 | Volume (built) | voxels on a regular grid: one row per active voxel (`ijk`, view count, colour, mean position) + voxel size + coordinate frame | Fuse Depth. Blender's own name and format: the Viewer shows a Volume object reading `volume.vdb` (grids `density`, `views`, `color`), written by Blender's bundled `openvdb` module (the worker venv has no OpenVDB build) |
+| Mesh (built) | polygon mesh (`mesh.npz`: vertices, faces, `Col` per vertex) + coordinate frame | the Geometry Nodes node's Mesh output (e.g. Grid to Mesh of a Volume); the Viewer shows it, Add to Scene makes an editable object |
 | Scene | bundle of a finished scene: matched Database, aligned Cameras (with intrinsics per device), filtered sparse Points, cleaned dense Points, final Splats, Planes, Shapes, coordinate frame | from Scene output; modules unpack what they need |
 
 ### Arrays
@@ -422,9 +423,16 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   frames.
 - **Mute** (M): a muted node passes the input of each output's type through (Blender's internal links), as in
   Geometry Nodes; a muted Viewer shows nothing.
-- **Geometry Nodes** (built): runs a vanilla Geometry Nodes group on Points or Splats (a PointCloud, splat attributes
-  included) inside Blender and bakes the result; hash = the input plus a fingerprint of the group. Anything vanilla
-  nodes can do on geometry goes there instead of a custom node. Custom math stays for Arrays on frames, cameras and
+- **Geometry Nodes** (built): runs a vanilla Geometry Nodes group on Points, Splats (a PointCloud, splat attributes
+  included) or a Volume (a Volume object reading `volume.vdb`) inside Blender and bakes the result as the same type,
+  a Mesh or Points; hash = the input plus a fingerprint of the group (nodes, interface defaults, the objects it
+  reads with their placement and mesh vertices). A Volume comes back through a read-back modifier (Grid Voxelize →
+  Grid to Points on `density`, `views` and `color` sampled there): voxels with density > 0.5 on the input's grid.
+  The group's inputs are drawn on the node like a modifier panel. Presets: Keep / Remove Inside Mesh (Object Info →
+  Mesh to SDF Grid at the Volume's voxel size → Sample Grid < 0 → Grid Deactivate Voxels; centres within about a
+  fifth of a voxel of the mesh's edges may land either way) and Volume to Mesh (Grid Dilate And Erode → Grid Mean →
+  Grid to Mesh, Col from the nearest voxel). This replaces dedicated Inside Mesh / Volume to Mesh / Mesh to Volume
+  nodes. Anything vanilla nodes can do on geometry goes there instead of a custom node. Custom math stays for Arrays on frames, cameras and
   video frames, which aren't geometry.
 - **Viewer shortcuts and previews**: Ctrl+Shift+click links a node's first data output to the active Viewer;
   nodes with image outputs show their first picture (Blender's preview collections) in a foldable Preview section.

@@ -563,9 +563,9 @@ class SplattingViewerNode(SplattingNode, bpy.types.Node):
                 what = "relative (larger = closer)" if h.get("kind") == "relative" else "depth in model units"
                 box.label(text=f"    {h.get('n', 0):,} maps, {what} → Image Editor (near warm, far cool)",
                           icon="IMAGE_ZDEPTH")
-            elif h.get("type") in ("cameras", "views", "points", "markers", "splats", "volume"):
+            elif h.get("type") in ("cameras", "views", "points", "markers", "splats", "volume", "mesh"):
                 what = {"cameras": "frames", "views": "frames", "points": "points", "markers": "markers",
-                        "splats": "Gaussians", "volume": "voxels"}[h["type"]]
+                        "splats": "Gaussians", "volume": "voxels", "mesh": "faces"}[h["type"]]
                 live = " (training, latest snapshot)" if h.get("live") else ""
                 box.label(text=f"    {h.get('n', 0):,} {what}{live} → 3D viewport ({scene3d.COLLECTION})", icon="VIEW3D")
                 if h["type"] == "points":

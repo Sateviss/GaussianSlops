@@ -23,6 +23,8 @@ LINK_TYPES = {
     "splats": ("Splats", "Splats", (0.95, 0.45, 0.75, 1.0)),
     # Voxels on a regular grid (volumes.py): a Volume object / Geometry Nodes grids in Blender.
     "volume": ("Volume", "Volume", (0.40, 0.75, 0.60, 1.0)),
+    # A polygon mesh (meshes.py), e.g. Grid to Mesh of a Volume through the Geometry Nodes node.
+    "mesh": ("Mesh", "Mesh", (0.00, 0.84, 0.64, 1.0)),
     "environment": ("Environment", "Environment", (0.95, 0.75, 0.55, 1.0)),
     "scene": ("Scene", "Scene", (1.00, 1.00, 1.00, 1.0)),
     # One number per element of a domain (every decoded video frame, every point, …), see core/arrays.py.

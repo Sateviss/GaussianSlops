@@ -1,7 +1,7 @@
 """Viewer objects in the 3D viewport (BLENDER_PLAN.md §7 Utility, §8): Cameras → one mesh of frustums, Points →
 a native PointCloud object carrying every per-point value as an attribute; Splats → Blender's own Gaussian splats
 (a point cloud of type 3D Gaussian Splat, all SH bands); Volume → a native Volume object reading the
-voxels' `volume.vdb` (volumes.py). Filtered Points show only the points they
+voxels' `volume.vdb` (volumes.py); Mesh → a mesh object coloured by its `Col` (meshes.py). Filtered Points show only the points they
 keep. Colour: the points' own, or Set Point Colour's (`colour` in the handle), or one of the Arrays linked to the
 same Viewer and measured on the Points (blue → yellow over its 1st–99th percentile); those Arrays are attributes too.
 
@@ -494,6 +494,17 @@ def show_volume(name: str, h: dict):
     return obj
 
 
+def show_mesh(name: str, h: dict):
+    """A mesh object from a mesh file, coloured by its `Col` (the points' material)."""
+    from . import meshes
+
+    mesh = meshes.to_blender(name, h)
+    mesh.materials.append(_points_material())
+    obj = _replace(name, mesh)
+    _orient(obj, h)
+    return obj
+
+
 def _red_material():
     mat = bpy.data.materials.get(MARKER_MATERIAL)
     if mat is None:
@@ -584,7 +595,7 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
     if look is not None and cams is not None:
         keep.append(look_through(f"{prefix}: camera", cams, camera_index(cams, *look)).name)
     for name, h in entries:
-        if not h.get("ready") or h.get("type") not in (*CAMERA_TYPES, "points", "markers", "splats", "volume"):
+        if not h.get("ready") or h.get("type") not in (*CAMERA_TYPES, "points", "markers", "splats", "volume", "mesh"):
             continue
         if h["type"] in CAMERA_TYPES and not frustums:
             continue
@@ -611,6 +622,8 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
             obj = show_splats(obj_name, h, dots=splat_dots, cameras=cams)
         elif h["type"] == "volume":
             obj = show_volume(obj_name, h)
+        elif h["type"] == "mesh":
+            obj = show_mesh(obj_name, h)
         else:
             obj = show_points(obj_name, h, cameras=cams, extra=extra, colour_by=0 if colour_by_array else -1)
         obj["splatting_hash"] = sig

@@ -1,0 +1,146 @@
+"""Headless check of the Geometry Nodes node on Volumes (BLENDER_PLAN.md §7 Utility, Geometry Nodes): the presets
+Keep / Remove Inside Mesh and Volume to Mesh on a small synthetic voxel shell, the Mesh link in the Viewer, and the
+group fingerprint following a mesh's vertices.
+
+    blender -b --factory-startup --python tests/blender_geonodes_volume.py -- <work dir>
+"""
+
+import shutil
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+import splatting_blender as addon  # noqa: E402
+from splatting_blender import engine, meshes, scene3d, volumes  # noqa: E402
+from splatting_blender.core import coords as CO  # noqa: E402
+from splatting_blender.nodes import geonodes as GN  # noqa: E402
+
+args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+work = Path(args[0]) if args else REPO / "tmp" / "test_geonodes_volume"
+FAILED = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg, flush=True)
+    if not cond:
+        FAILED.append(msg)
+
+
+if work.exists():
+    shutil.rmtree(work)
+(work / "in").mkdir(parents=True)
+addon.register()
+
+# A hollow box, 2 × 2 × 2 m, one voxel thick (5 cm voxels), 2 % of its voxels missing (holes).
+VOX = 0.05
+rng = np.random.default_rng(0)
+r = np.arange(-20, 20)
+I, J, K = np.meshgrid(r, r, r, indexing="ij")
+ijk = np.stack([I, J, K], -1).reshape(-1, 3)
+shell = ((ijk == -20) | (ijk == 19)).any(1)
+ijk = ijk[shell & (rng.random(len(ijk)) > 0.02)].astype(np.int32)
+n = len(ijk)
+views = rng.integers(1, 20, n).astype(np.int32)
+rgb = rng.integers(0, 256, (n, 3)).astype(np.uint8)
+xyz = ((ijk + 0.5) * VOX + rng.normal(0, 0.005, (n, 3))).astype(np.float32)
+volumes.write(work / "in" / "voxels.npz", dict(ijk=ijk, views=views, rgb=rgb, xyz=xyz))
+vol = dict(type="volume", file="voxels.npz", bake_dir=str(work / "in"), n=n, voxel=VOX, ready=True,
+           coords=dict(matrix=np.eye(4).tolist(), aligned=True, root="synthetic"))
+
+# The cutting mesh: a cube, off the grid so no voxel centre lies on a face.
+bpy.ops.mesh.primitive_cube_add(size=1.23, location=(0.71, 0.07, 0.03))
+cube = bpy.context.active_object
+cube.name = "Cutter"
+centres = (ijk + 0.5) * VOX
+world = centres @ CO.display(vol)[:3, :3].T + CO.display(vol)[:3, 3]
+want_inside = (np.abs(world - np.array(cube.location)) < 1.23 / 2).all(1)
+
+tree = bpy.data.node_groups.new("GN Volume", engine.TREE_IDNAME)
+node = tree.nodes.new("SplattingGeometryNodesNode")
+node.data_type = "VOLUME"
+node.sync_sockets()
+check([s.identifier for s in node.inputs if s.enabled] == ["volume"]
+      and [s.identifier for s in node.outputs if s.enabled] == ["volume"],
+      "Type Volume shows the Volume input and output only")
+
+res = {}
+for preset in ("KEEP_INSIDE", "REMOVE_INSIDE"):
+    bpy.ops.splatting.geonodes_preset(preset=preset, tree=tree.name, node=node.name)
+    g = node.node_group
+    g.interface.items_tree["Mesh"].default_value = cube
+    out = work / preset
+    out.mkdir()
+    r_ = node.run_in_blender({"volume": vol}, {}, out)
+    h = dict(r_["outputs"]["volume"], bake_dir=str(out))
+    d = np.load(out / "voxels.npz")
+    res[preset] = (h, d)
+    want = want_inside if preset == "KEEP_INSIDE" else ~want_inside
+    got = np.zeros(n, bool)
+    rows = volumes.lookup(vol, (d["ijk"] + 0.5) * VOX, np.eye(4))
+    got[rows[rows >= 0]] = True
+    # Mesh to SDF Grid samples the distance at the voxel size, so a centre within about a voxel of the mesh's
+    # edges and corners may land either way.
+    edge = np.abs(np.abs(world - np.array(cube.location)) - 1.23 / 2).min(1)
+    wrong = got != want
+    check(wrong.sum() <= 0.002 * n and (edge[wrong] < VOX).all(),
+          f"{g.name}: {h['n']} voxels (want {int(want.sum())}), {int(wrong.sum())} differ, all within "
+          f"{edge[wrong].max() if wrong.any() else 0:.3f} m of the mesh (voxel {VOX})")
+    k = rows.clip(0)
+    check(np.allclose(d["xyz"], xyz[k]) and (d["views"] == views[k]).all()
+          and np.abs(d["rgb"].astype(int) - rgb[k]).max() <= 1,
+          f"{g.name}: positions, view counts and colours carried over "
+          f"(colour off by ≤ {np.abs(d['rgb'].astype(int) - rgb[k]).max() if len(k) else 0})")
+
+# Fingerprint: moving one vertex of the cutter changes it.
+fp = GN.fingerprint(node.node_group)
+cube.data.vertices[0].co.x += 0.01
+fp2 = GN.fingerprint(node.node_group)
+cube.data.vertices[0].co.x -= 0.01
+check(fp != fp2 and GN.fingerprint(node.node_group) == fp, "the group fingerprint follows the mesh's vertices")
+
+# Volume to Mesh: a closed, coloured surface around the shell despite the holes.
+bpy.ops.splatting.geonodes_preset(preset="TO_MESH", tree=tree.name, node=node.name)
+node.sync_sockets()
+check(node.output_type == "MESH" and [s.identifier for s in node.outputs if s.enabled] == ["mesh"],
+      "Volume to Mesh sets Output Mesh")
+out = work / "TO_MESH"
+out.mkdir()
+r_ = node.run_in_blender({"volume": vol}, {}, out)
+mh = dict(r_["outputs"]["mesh"], bake_dir=str(out), ready=True)
+m = meshes.load(mh)
+verts = m["verts"]
+corners = m["corner_verts"]
+starts = np.r_[0, np.cumsum(m["face_sizes"])[:-1]]
+nxt = np.arange(len(corners)) + 1
+ends = starts + m["face_sizes"]
+nxt[ends - 1] = starts  # each face's last corner wraps to its first
+edges = np.sort(np.stack([corners, corners[nxt]], 1), 1)
+_u, cnt = np.unique(edges, axis=0, return_counts=True)
+dist = np.abs(np.abs(verts) - 1.0).min(1)  # distance to the nearest face plane of the 2 m box
+check(len(m["face_sizes"]) > 1000 and (cnt == 2).all() and np.percentile(dist, 99) < 3 * VOX,
+      f"Volume to Mesh: {len(m['face_sizes'])} faces, {int((cnt != 2).sum())} open edges, "
+      f"99 % of vertices within {np.percentile(dist, 99):.3f} m of the box")
+check("rgb" in m and len(m["rgb"]) == len(verts) and m["rgb"].std() > 20, "the mesh carries the voxels' colours")
+obj = scene3d.show_mesh("Viewer: mesh", mh)
+check(obj.type == "MESH" and len(obj.data.polygons) == len(m["face_sizes"]) and "Col" in obj.data.attributes,
+      f"the Viewer shows the Mesh ({len(obj.data.polygons)} faces)")
+
+# Points still pass through (the bridge's first use): an empty group keeps every point, colour and attribute.
+np.savez(work / "in" / "points.npz", xyz=xyz, rgb=rgb, views=views)
+pts = dict(type="points", file="points.npz", bake_dir=str(work / "in"), n=n, ready=True, coords=vol["coords"])
+node.data_type, node.output_type = "POINTS", "SAME"
+bpy.ops.splatting.geonodes_new(tree=tree.name, node=node.name)
+out = work / "POINTS"
+out.mkdir()
+r_ = node.run_in_blender({"points": pts}, {}, out)
+z = np.load(out / "points.npz")
+check(r_["outputs"]["points"]["n"] == n and np.allclose(z["xyz"], xyz) and (z["rgb"] == rgb).all()
+      and (z["views"] == views).all(), f"Points through an empty group: {r_['outputs']['points']['n']} of {n}")
+
+print("FAILED:" if FAILED else "ALL PASSED", *FAILED, sep="\n  ")
+sys.exit(1 if FAILED else 0)
