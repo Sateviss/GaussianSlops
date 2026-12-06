@@ -103,6 +103,40 @@ fp2 = GN.fingerprint(node.node_group)
 cube.data.vertices[0].co.x -= 0.01
 check(fp != fp2 and GN.fingerprint(node.node_group) == fp, "the group fingerprint follows the mesh's vertices")
 
+# Remove Small Blobs: the shell (with its holes) plus blobs far outside it.
+def box(origin, size):
+    a = np.stack(np.meshgrid(*[np.arange(s) for s in size], indexing="ij"), -1).reshape(-1, 3)
+    return (a + origin).astype(np.int32)
+
+
+blobs = {"9 voxels": box((40, 0, 0), (3, 3, 1)),
+         "30 voxels": box((40, 10, 0), (3, 5, 2)),
+         "pair 1 apart": np.array([[40, 20, 0], [42, 20, 0]], np.int32),
+         "12 + 12, 1 apart": np.r_[box((40, 30, 0), (3, 4, 1)), box((44, 30, 0), (3, 4, 1))],
+         "12 + 12, corner": np.r_[box((40, 40, 0), (3, 4, 1)), box((43, 44, 1), (3, 4, 1))],
+         # a 7 × 7 × 7 block with a 3 × 3 × 3 hollow: the hollow's inner surface must not count as a blob
+         "hollow block": np.array([v for v in box((40, 50, 0), (7, 7, 7))
+                                   if not (np.abs(v - (43, 53, 3)) <= 1).all()], np.int32)}
+bijk = np.concatenate([ijk, *blobs.values()])
+bn = len(bijk)
+(work / "blobs").mkdir()
+volumes.write(work / "blobs" / "voxels.npz", dict(ijk=bijk, views=np.ones(bn, np.int32),
+                                                    rgb=np.zeros((bn, 3), np.uint8),
+                                                    xyz=((bijk + 0.5) * VOX).astype(np.float32)))
+bvol = dict(vol, bake_dir=str(work / "blobs"), n=bn)
+bpy.ops.splatting.geonodes_preset(preset="SMALL_BLOBS", tree=tree.name, node=node.name)
+for gap, gone in ((1, ("9 voxels", "pair 1 apart")), (0, ("9 voxels", "pair 1 apart", "12 + 12, 1 apart"))):
+    node.node_group.interface.items_tree["Gap"].default_value = gap
+    out = work / f"BLOBS_{gap}"
+    out.mkdir()
+    r_ = node.run_in_blender({"volume": bvol}, {}, out)
+    got = {tuple(v) for v in np.load(out / "voxels.npz")["ijk"]}
+    kept = {k: sum(tuple(v) in got for v in b) for k, b in blobs.items()}
+    shell_kept = sum(tuple(v) in got for v in ijk)
+    check(shell_kept == n and all((kept[k] == 0) == (k in gone) for k in blobs)
+          and all(kept[k] in (0, len(b)) for k, b in blobs.items()),
+          f"Remove Small Blobs, Gap {gap}: shell {shell_kept}/{n}, blobs kept {kept}")
+
 # Volume to Mesh: a closed, coloured surface around the shell despite the holes.
 bpy.ops.splatting.geonodes_preset(preset="TO_MESH", tree=tree.name, node=node.name)
 node.sync_sockets()

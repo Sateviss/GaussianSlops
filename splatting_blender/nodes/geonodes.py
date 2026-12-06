@@ -489,6 +489,30 @@ def _density(g, gi, x=-600, y=0):
     return n
 
 
+def _voxel_size(g, get, x=-400, y=-200):
+    """The density grid's voxel size: Grid Info → Separate Transform → Separate XYZ, X."""
+    info = _node(g, "GeometryNodeGridInfo", x, y)
+    g.links.new(get.outputs["Grid"], info.inputs["Grid"])
+    sep_t = _node(g, "FunctionNodeSeparateTransform", x + 200, y)
+    g.links.new(info.outputs["Transform"], sep_t.inputs["Transform"])
+    sep_s = _node(g, "ShaderNodeSeparateXYZ", x + 400, y)
+    g.links.new(sep_t.outputs["Scale"], sep_s.inputs[0])
+    return sep_s.outputs["X"]
+
+
+def _deactivate(g, go, get, selection, x=200):
+    """Grid Deactivate Voxels on the density grid where `selection` is true, stored back as "density"."""
+    off = _node(g, "GeometryNodeGridDeactivateVoxels", x, 0)
+    g.links.new(get.outputs["Grid"], off.inputs["Grid"])
+    g.links.new(selection, off.inputs["Selection"])
+    store = _node(g, "GeometryNodeStoreNamedGrid", x + 200, 0, data_type="FLOAT")
+    store.inputs["Name"].default_value = "density"
+    g.links.new(get.outputs["Volume"], store.inputs["Volume"])
+    g.links.new(off.outputs["Grid"], store.inputs["Grid"])
+    go.location = (x + 400, 0)
+    g.links.new(store.outputs[0], go.inputs[0])
+
+
 def preset_inside(keep: bool):
     """Keep (or remove) the voxels whose centre is inside a closed mesh: Object Info → Mesh to SDF Grid at the
     Volume's voxel size → Sample Grid < 0, then Grid Deactivate Voxels on the density grid."""
@@ -496,17 +520,12 @@ def preset_inside(keep: bool):
     _input(g, "Mesh", "NodeSocketObject", tip="A closed mesh: voxels with their centre inside it are "
                                               + ("kept" if keep else "removed"))
     get = _density(g, gi)
-    info = _node(g, "GeometryNodeGridInfo", -400, -200)
-    g.links.new(get.outputs["Grid"], info.inputs["Grid"])
-    sep_t = _node(g, "FunctionNodeSeparateTransform", -200, -200)
-    g.links.new(info.outputs["Transform"], sep_t.inputs["Transform"])
-    sep_s = _node(g, "ShaderNodeSeparateXYZ", 0, -200)
-    g.links.new(sep_t.outputs["Scale"], sep_s.inputs[0])
+    voxel = _voxel_size(g, get)
     oi = _node(g, "GeometryNodeObjectInfo", -400, -400, transform_space="RELATIVE")
     g.links.new(gi.outputs["Mesh"], oi.inputs["Object"])
     sdf = _node(g, "GeometryNodeMeshToSDFGrid", 200, -400)
     g.links.new(oi.outputs["Geometry"], sdf.inputs["Mesh"])
-    g.links.new(sep_s.outputs["X"], sdf.inputs["Voxel Size"])
+    g.links.new(voxel, sdf.inputs["Voxel Size"])
     pos = _node(g, "GeometryNodeInputPosition", 200, -600)
     smp = _node(g, "GeometryNodeSampleGrid", 400, -400)
     g.links.new(sdf.outputs[0], smp.inputs["Grid"])
@@ -515,15 +534,96 @@ def preset_inside(keep: bool):
                 operation="GREATER_EQUAL" if keep else "LESS_THAN")  # the voxels to deactivate
     g.links.new(smp.outputs[0], cmp.inputs[0])
     cmp.inputs[1].default_value = 0.0
-    off = _node(g, "GeometryNodeGridDeactivateVoxels", 200, 0)
-    g.links.new(get.outputs["Grid"], off.inputs["Grid"])
-    g.links.new(cmp.outputs[0], off.inputs["Selection"])
-    store = _node(g, "GeometryNodeStoreNamedGrid", 400, 0, data_type="FLOAT")
-    store.inputs["Name"].default_value = "density"
-    g.links.new(get.outputs["Volume"], store.inputs["Volume"])
-    g.links.new(off.outputs["Grid"], store.inputs["Grid"])
-    go.location = (800, 0)
-    g.links.new(store.outputs[0], go.inputs[0])
+    _deactivate(g, go, get, cmp.outputs[0])
+    return g
+
+
+def preset_small_blobs():
+    """Remove blobs of fewer than Min Voxels voxels. Blobs: every voxel centre gets a ball of radius
+    (Gap + 1) × √3/2 + 0.1 voxels (Points to SDF Grid at half the voxel size), so voxels at most Gap empty voxels apart diagonally (a little
+    more along the axes) overlap; Grid to Mesh → Mesh Island numbers the merged shapes. Each voxel takes the island
+    of its nearest surface vertex, Accumulate Field counts voxels per island, and the density grid deactivates the
+    voxels of small islands."""
+    g, gi, go = _new_group("Remove Small Blobs")
+    _input(g, "Min Voxels", "NodeSocketInt", 20, 1, 1_000_000, "Blobs with fewer voxels are removed")
+    _input(g, "Gap", "NodeSocketInt", 1, 0, 10, "Voxels this many empty voxels apart still count as one blob "
+                                                 "(0 = touching, also at an edge or corner)")
+    get = _density(g, gi)
+    voxel = _voxel_size(g, get)
+    vox = _node(g, "GeometryNodeGridVoxelize", -400, -400)
+    g.links.new(get.outputs["Grid"], vox.inputs["Grid"])
+    pts = _node(g, "GeometryNodeGridToPoints", -200, -400)
+    g.links.new(vox.outputs["Grid"], pts.inputs["Grid"])
+    # radius = ((Gap + 1) × √3/2 + 0.1) × voxel: balls of voxels Gap apart diagonally overlap, not just touch
+    add = _node(g, "ShaderNodeMath", -200, -700, operation="ADD")
+    g.links.new(gi.outputs["Gap"], add.inputs[0])
+    add.inputs[1].default_value = 1.0
+    mad = _node(g, "ShaderNodeMath", 0, -700, operation="MULTIPLY_ADD")
+    g.links.new(add.outputs[0], mad.inputs[0])
+    mad.inputs[1].default_value = 3 ** 0.5 / 2
+    mad.inputs[2].default_value = 0.1
+    rad = _node(g, "ShaderNodeMath", 200, -700, operation="MULTIPLY")
+    g.links.new(mad.outputs[0], rad.inputs[0])
+    g.links.new(voxel, rad.inputs[1])
+    sdf = _node(g, "GeometryNodePointsToSDFGrid", 400, -500)
+    g.links.new(pts.outputs["Points"], sdf.inputs["Points"])
+    g.links.new(rad.outputs[0], sdf.inputs["Radius"])
+    half = _node(g, "ShaderNodeMath", 200, -900, operation="MULTIPLY")  # at the voxel size, a one-voxel gap
+    g.links.new(voxel, half.inputs[0])                                   # between two balls has no sample in it
+    half.inputs[1].default_value = 0.5
+    g.links.new(half.outputs[0], sdf.inputs["Voxel Size"])
+    mesh = _node(g, "GeometryNodeGridToMesh", 600, -500)
+    g.links.new(sdf.outputs[0], mesh.inputs["Grid"])
+    mesh.inputs["Threshold"].default_value = 0.0
+    # Hollows inside a blob get their own inward-facing island: drop islands whose signed volume
+    # (Σ area × position · normal / 3) is negative, so voxels beside a hollow take their blob's outer surface.
+    island = _node(g, "GeometryNodeInputMeshIsland", 600, -1100)
+    vpos = _node(g, "GeometryNodeInputPosition", 600, -900)
+    vnor = _node(g, "GeometryNodeInputNormal", 600, -1000)
+    dot = _node(g, "ShaderNodeVectorMath", 800, -900, operation="DOT_PRODUCT")
+    g.links.new(vpos.outputs[0], dot.inputs[0])
+    g.links.new(vnor.outputs["Normal"], dot.inputs[1])
+    area = _node(g, "GeometryNodeInputMeshFaceArea", 800, -1100)
+    vol = _node(g, "ShaderNodeMath", 1000, -900, operation="MULTIPLY")
+    g.links.new(dot.outputs["Value"], vol.inputs[0])
+    g.links.new(area.outputs[0], vol.inputs[1])
+    vsum = _node(g, "GeometryNodeAccumulateField", 1200, -900, data_type="FLOAT", domain="FACE")
+    g.links.new(vol.outputs[0], vsum.inputs["Value"])
+    g.links.new(island.outputs["Island Index"], vsum.inputs["Group ID"])
+    hollow = _node(g, "FunctionNodeCompare", 1400, -900, data_type="FLOAT", operation="LESS_THAN")
+    g.links.new(vsum.outputs["Total"], hollow.inputs[0])
+    hollow.inputs[1].default_value = 0.0
+    outer = _node(g, "GeometryNodeDeleteGeometry", 800, -500, domain="FACE")
+    g.links.new(mesh.outputs["Mesh"], outer.inputs["Geometry"])
+    g.links.new(hollow.outputs[0], outer.inputs["Selection"])
+    # each voxel: the island of its nearest outer-surface vertex
+    near = _node(g, "GeometryNodeSampleNearest", 1000, -600, domain="POINT")
+    g.links.new(outer.outputs[0], near.inputs["Geometry"])
+    isl = _node(g, "GeometryNodeSampleIndex", 1000, -600, data_type="INT", domain="POINT")
+    g.links.new(outer.outputs[0], isl.inputs["Geometry"])
+    g.links.new(island.outputs["Island Index"], isl.inputs["Value"])
+    g.links.new(near.outputs["Index"], isl.inputs["Index"])
+    # voxels per island, stored on the points
+    acc = _node(g, "GeometryNodeAccumulateField", 1200, -600, data_type="INT", domain="POINT")
+    acc.inputs["Value"].default_value = 1
+    g.links.new(isl.outputs[0], acc.inputs["Group ID"])
+    size = _node(g, "GeometryNodeStoreNamedAttribute", 1400, -400, data_type="INT", domain="POINT")
+    size.inputs["Name"].default_value = "blob_size"
+    g.links.new(pts.outputs["Points"], size.inputs["Geometry"])
+    g.links.new(acc.outputs["Total"], size.inputs["Value"])
+    # back on the grid: each voxel's own point (the nearest one) says its blob's size
+    near2 = _node(g, "GeometryNodeSampleNearest", 1600, -300, domain="POINT")
+    g.links.new(size.outputs[0], near2.inputs["Geometry"])
+    attr = _node(g, "GeometryNodeInputNamedAttribute", 1600, -500, data_type="INT")
+    attr.inputs["Name"].default_value = "blob_size"
+    got = _node(g, "GeometryNodeSampleIndex", 1800, -300, data_type="INT", domain="POINT")
+    g.links.new(size.outputs[0], got.inputs["Geometry"])
+    g.links.new(attr.outputs[0], got.inputs["Value"])
+    g.links.new(near2.outputs["Index"], got.inputs["Index"])
+    cmp = _node(g, "FunctionNodeCompare", 2000, -300, data_type="INT", operation="LESS_THAN")
+    g.links.new(got.outputs[0], cmp.inputs[0])
+    g.links.new(gi.outputs["Min Voxels"], cmp.inputs[1])
+    _deactivate(g, go, get, cmp.outputs[0], x=2200)
     return g
 
 
@@ -578,6 +678,7 @@ def preset_to_mesh():
 
 PRESETS = [("KEEP_INSIDE", "Keep Inside Mesh", "Volume → Volume: keep the voxels inside a closed mesh"),
            ("REMOVE_INSIDE", "Remove Inside Mesh", "Volume → Volume: remove the voxels inside a closed mesh"),
+           ("SMALL_BLOBS", "Remove Small Blobs", "Volume → Volume: remove blobs of fewer than N voxels"),
            ("TO_MESH", "Volume to Mesh", "Volume → Mesh: a smoothed, coloured surface around the voxels")]
 
 
@@ -626,7 +727,8 @@ class SPLATTING_OT_geonodes_preset(bpy.types.Operator):
             node.node_group = preset_to_mesh()
         else:
             node.output_type = "SAME"
-            node.node_group = preset_inside(self.preset == "KEEP_INSIDE")
+            node.node_group = (preset_small_blobs() if self.preset == "SMALL_BLOBS"
+                               else preset_inside(self.preset == "KEEP_INSIDE"))
         return {"FINISHED"}
 
 

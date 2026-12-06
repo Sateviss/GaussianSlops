@@ -431,8 +431,13 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   The group's inputs are drawn on the node like a modifier panel. Presets: Keep / Remove Inside Mesh (Object Info →
   Mesh to SDF Grid at the Volume's voxel size → Sample Grid < 0 → Grid Deactivate Voxels; centres within about a
   fifth of a voxel of the mesh's edges may land either way) and Volume to Mesh (Grid Dilate And Erode → Grid Mean →
-  Grid to Mesh, Col from the nearest voxel). This replaces dedicated Inside Mesh / Volume to Mesh / Mesh to Volume
-  nodes. Anything vanilla nodes can do on geometry goes there instead of a custom node. Custom math stays for Arrays on frames, cameras and
+  Grid to Mesh, Col from the nearest voxel) and Remove Small Blobs (Min Voxels, Gap: each voxel centre a ball of
+  radius ((Gap + 1) × √3/2 + 0.1) voxels, Points to SDF Grid at half the voxel size (at the voxel size a one-voxel
+  gap has no sample in it) → Grid to Mesh → Mesh Island; islands with negative signed volume are hollows inside a
+  blob and are dropped, each voxel takes its nearest vertex's island, Accumulate Field counts voxels per island →
+  Grid Deactivate Voxels below Min Voxels; Fuse Depth sample, 1.04 M voxels, Gap 1: 12 s, ≈ 5 GB, removes 7369
+  voxels, all from blobs under 20 voxels by exact labelling). This replaces dedicated Inside Mesh / Volume to Mesh /
+  Mesh to Volume / blob filter nodes. Anything vanilla nodes can do on geometry goes there instead of a custom node. Custom math stays for Arrays on frames, cameras and
   video frames, which aren't geometry.
 - **Viewer shortcuts and previews**: Ctrl+Shift+click links a node's first data output to the active Viewer;
   nodes with image outputs show their first picture (Blender's preview collections) in a foldable Preview section.
