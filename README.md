@@ -196,7 +196,8 @@ a Blender camera at a frame with its photo behind), Points as a point cloud (col
 Markers as red brackets with their id, Splats as Blender's own Gaussian splats (a point cloud of type 3D Gaussian
 Splat; while Train Splats runs, its latest snapshot; Show as Dots: plain points in the base colour, opacity ≥ 0.1),
 Depth Maps in the Image Editor (near warm, far cool, no data black), Volumes as Volume objects (Principled Volume
-coloured by the `color` grid), Meshes as mesh objects coloured by `Col`.
+in the `color` grid's colours, emitting them, and dense enough that one voxel is nearly opaque in Solid mode and
+renders whatever the voxel size), Meshes as mesh objects coloured by `Col`.
 
 **Groups**: Ctrl+G groups the selected nodes (links across the edge become group inputs and outputs), Tab enters
 the active group, Ctrl+Tab leaves it, Ctrl+Alt+G ungroups; Add → Group adds Group Input / Output and existing

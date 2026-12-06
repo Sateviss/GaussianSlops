@@ -130,6 +130,13 @@ obj = scene3d.show_mesh("Viewer: mesh", mh)
 check(obj.type == "MESH" and len(obj.data.polygons) == len(m["face_sizes"]) and "Col" in obj.data.attributes,
       f"the Viewer shows the Mesh ({len(obj.data.polygons)} faces)")
 
+# The Viewer's Volume: one voxel nearly opaque (density from the voxel size), in its own colours.
+vobj = scene3d.show_volume("Viewer: volume", vol)
+check(abs(vobj["splatting_density"] - scene3d.VOXEL_DEPTH / VOX) < 1e-6
+      and vobj.data.display.density == scene3d.SOLID_FACTOR * scene3d.VOXEL_DEPTH / VOX
+      and vobj.data.materials[0].get("splatting_version") == scene3d.VOLUME_MATERIAL_VERSION,
+      f"the Viewer's Volume: density {vobj['splatting_density']:.0f} per unit, Solid {vobj.data.display.density:.0f}")
+
 # Points still pass through (the bridge's first use): an empty group keeps every point, colour and attribute.
 np.savez(work / "in" / "points.npz", xyz=xyz, rgb=rgb, views=views)
 pts = dict(type="points", file="points.npz", bake_dir=str(work / "in"), n=n, ready=True, coords=vol["coords"])

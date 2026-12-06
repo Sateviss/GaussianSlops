@@ -460,36 +460,62 @@ def show_splats(name: str, h: dict, dots: bool = False, cameras: dict | None = N
 
 
 VOLUME_MATERIAL = "Splatting Volume"
+VOLUME_MATERIAL_VERSION = 2  # 2: density from the object (per voxel size), emission in the voxels' colour
+VOXEL_DEPTH = 3.0  # optical depth of one voxel: a one-voxel shell lets ≈ 5 % through
+SOLID_FACTOR = 5.0  # Solid mode's display density per unit of optical depth (measured: ≈ 0.19 per density·length)
 
 
 def _volume_material():
-    """Principled Volume coloured by the `color` grid, its density from `density` (the voxels' own colours in
-    EEVEE and Cycles)."""
+    """Principled Volume in the voxels' own colours, lit or not (EEVEE and Cycles): density = the `density` grid ×
+    the object's `splatting_density` (VOXEL_DEPTH / voxel size), emission = the `color` grid × the same density, so
+    a voxel shows its colour at about the opacity one voxel has."""
     mat = bpy.data.materials.get(VOLUME_MATERIAL)
+    if mat is not None and mat.get("splatting_version") == VOLUME_MATERIAL_VERSION:
+        return mat
     if mat is None:
         mat = bpy.data.materials.new(VOLUME_MATERIAL)
-        mat.use_nodes = True
-        nt = mat.node_tree
-        nt.nodes.clear()
-        out = nt.nodes.new("ShaderNodeOutputMaterial")
-        pv = nt.nodes.new("ShaderNodeVolumePrincipled")
-        pv.inputs["Color Attribute"].default_value = "color"
-        pv.inputs["Density Attribute"].default_value = "density"
-        pv.inputs["Density"].default_value = 50.0
-        pv.location, out.location = (-300, 0), (0, 0)
-        nt.links.new(pv.outputs["Volume"], out.inputs["Volume"])
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    pv = nt.nodes.new("ShaderNodeVolumePrincipled")
+    pv.inputs["Density Attribute"].default_value = ""
+    col = nt.nodes.new("ShaderNodeAttribute")
+    col.attribute_name = "color"
+    den = nt.nodes.new("ShaderNodeAttribute")
+    den.attribute_name = "density"
+    per = nt.nodes.new("ShaderNodeAttribute")
+    per.attribute_type, per.attribute_name = "OBJECT", "splatting_density"
+    mul = nt.nodes.new("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    nt.links.new(den.outputs["Fac"], mul.inputs[0])
+    nt.links.new(per.outputs["Fac"], mul.inputs[1])
+    nt.links.new(mul.outputs[0], pv.inputs["Density"])
+    nt.links.new(mul.outputs[0], pv.inputs["Emission Strength"])
+    nt.links.new(col.outputs["Color"], pv.inputs["Color"])
+    nt.links.new(col.outputs["Color"], pv.inputs["Emission Color"])
+    nt.links.new(pv.outputs["Volume"], out.inputs["Volume"])
+    for n, x, y in ((col, -700, 200), (den, -900, -100), (per, -900, -300), (mul, -600, -200), (pv, -300, 0),
+                    (out, 0, 0)):
+        n.location = (x, y)
+    mat["splatting_version"] = VOLUME_MATERIAL_VERSION
     return mat
 
 
 def show_volume(name: str, h: dict):
-    """A Volume object reading the voxels' `volume.vdb` (written once by volumes.vdb_file)."""
+    """A Volume object reading the voxels' `volume.vdb` (written once by volumes.vdb_file), dense enough that one
+    voxel is nearly opaque in Solid mode and in renders, whatever the voxel size (a fused Volume is a shell one or
+    two voxels thick)."""
     from . import volumes
 
     path = volumes.vdb_file(h)
     vol = bpy.data.volumes.new(name)
     vol.filepath = str(path)
     vol.materials.append(_volume_material())
+    voxel = max(float(h.get("voxel", 0.0)) * coords.scale_of(coords.matrix(h)), 1e-9)  # in scene units
+    vol.display.density = SOLID_FACTOR * VOXEL_DEPTH / voxel
     obj = _replace(name, vol)
+    obj["splatting_density"] = VOXEL_DEPTH / voxel
     _orient(obj, h)
     return obj
 
@@ -609,7 +635,8 @@ def show(prefix: str, entries: list[tuple[str, dict]], colour_by_array: bool = F
         extra = point_arrays(h, entries) if h["type"] == "points" else []
         sig = "|".join([h.get("hash", ""), *(a.get("hash", "") for _n, a in entries if arrays.is_array(a))]
                        + ([f"c{int(colour_by_array)}"] if h["type"] == "points" else [])
-                       + ([f"d{int(splat_dots)}"] if h["type"] == "splats" else []))
+                       + ([f"d{int(splat_dots)}"] if h["type"] == "splats" else [])
+                       + ([f"v{VOLUME_MATERIAL_VERSION}"] if h["type"] == "volume" else []))
         obj = bpy.data.objects.get(obj_name)
         if obj is not None and obj.get("splatting_hash") == sig:
             _orient(obj, h)  # same data: only put it back where the Viewer shows it
