@@ -1,6 +1,6 @@
-"""Headless check of the Geometry Nodes node on Volumes (BLENDER_PLAN.md §7 Utility, Geometry Nodes): the presets
-Keep / Remove Inside Mesh and Volume to Mesh on a small synthetic voxel shell, the Mesh link in the Viewer, and the
-group fingerprint following a mesh's vertices.
+"""Headless check of the Geometry Nodes node (BLENDER_PLAN.md §7 Utility, Geometry Nodes): the presets Keep / Remove
+Inside Mesh on a small synthetic voxel shell, on Points and on Splats (two overlapping cutters in a collection, Margin),
+Volume to Mesh, the Mesh link in the Viewer, and the group fingerprint following a mesh's vertices.
 
     blender -b --factory-startup --python tests/blender_geonodes_volume.py -- <work dir>
 """
@@ -56,6 +56,8 @@ vol = dict(type="volume", file="voxels.npz", bake_dir=str(work / "in"), n=n, vox
 bpy.ops.mesh.primitive_cube_add(size=1.23, location=(0.71, 0.07, 0.03))
 cube = bpy.context.active_object
 cube.name = "Cutter"
+cutters = bpy.data.collections.new("Cutters")
+cutters.objects.link(cube)
 centres = (ijk + 0.5) * VOX
 world = centres @ CO.display(vol)[:3, :3].T + CO.display(vol)[:3, 3]
 want_inside = (np.abs(world - np.array(cube.location)) < 1.23 / 2).all(1)
@@ -72,7 +74,7 @@ res = {}
 for preset in ("KEEP_INSIDE", "REMOVE_INSIDE"):
     bpy.ops.splatting.geonodes_preset(preset=preset, tree=tree.name, node=node.name)
     g = node.node_group
-    g.interface.items_tree["Mesh"].default_value = cube
+    g.interface.items_tree["Meshes"].default_value = cutters
     out = work / preset
     out.mkdir()
     r_ = node.run_in_blender({"volume": vol}, {}, out)
@@ -182,6 +184,58 @@ r_ = node.run_in_blender({"points": pts}, {}, out)
 z = np.load(out / "points.npz")
 check(r_["outputs"]["points"]["n"] == n and np.allclose(z["xyz"], xyz) and (z["rgb"] == rgb).all()
       and (z["views"] == views).all(), f"Points through an empty group: {r_['outputs']['points']['n']} of {n}")
+
+# Keep / Remove Inside Mesh on Points and Splats: two overlapping cutters (their union), test positions.
+bpy.ops.mesh.primitive_cube_add(size=0.83, location=(-0.41, 0.33, -0.07))
+cube2 = bpy.context.active_object
+cutters.objects.link(cube2)
+P = rng.uniform(-1.2, 1.2, (20000, 3)).astype(np.float32)
+pw = P @ CO.display(vol)[:3, :3].T + CO.display(vol)[:3, 3]
+sd = np.minimum(*[np.abs(pw - np.array(c.location)).max(1) - c.dimensions[0] / 2 for c in (cube, cube2)])
+inside = sd < 0  # sd: Chebyshev distance to the union (exact sign; ≤ the true distance outside)
+np.savez(work / "in" / "test_points.npz", xyz=P, rgb=rng.integers(0, 256, (len(P), 3)).astype(np.uint8))
+tp = dict(pts, file="test_points.npz", n=len(P))
+SIG = rng.uniform(0.005, 0.06, (len(P), 3)).astype(np.float32)
+q = rng.normal(size=(len(P), 4)).astype(np.float32)
+GN.splat_files.write(work / "in" / "splats.ply", P, rng.normal(size=(len(P), 3)), np.zeros((len(P), 3, 3)),
+                     rng.uniform(0.1, 1, len(P)), SIG, q / np.linalg.norm(q, axis=1, keepdims=True))
+ts = dict(type="splats", file="splats.ply", bake_dir=str(work / "in"), n=len(P), ready=True, coords=vol["coords"])
+VS = 0.02
+for dtype, data, key in (("POINTS", tp, "points"), ("SPLATS", ts, "splats")):
+    node.data_type = dtype
+    for preset in ("KEEP_INSIDE", "REMOVE_INSIDE"):
+        bpy.ops.splatting.geonodes_preset(preset=preset, tree=tree.name, node=node.name)
+        g = node.node_group
+        check(node.data_type == dtype and node.output_type == "SAME", f"{g.name} keeps the node's Type {dtype}")
+        g.interface.items_tree["Meshes"].default_value = cutters
+        g.interface.items_tree["Voxel Size"].default_value = VS
+        for margin in ((0.0, 2.0) if dtype == "SPLATS" else (0.0,)):
+            if dtype == "SPLATS":
+                g.interface.items_tree["Margin"].default_value = margin
+            out = work / f"{dtype}_{preset}_{margin}"
+            out.mkdir()
+            r_ = node.run_in_blender({key: data}, {}, out)
+            if dtype == "POINTS":
+                got_xyz = np.load(out / "points.npz")["xyz"]
+            else:
+                got_xyz = GN.splat_files.read(out / "splats.ply")["position"]
+            reach = margin * SIG.max(1)
+            want = sd < -reach if preset == "KEEP_INSIDE" else sd >= reach
+            kept = np.zeros(len(P), bool)
+            idx = {tuple(v) for v in np.round(got_xyz, 5)}
+            kept = np.array([tuple(v) in idx for v in np.round(P, 5)])
+            wrong = kept != want
+            # sd is exact only in sign: near edges the true distance is larger, so allow ≈ a voxel there
+            border = np.abs(np.abs(sd) - reach) < 1.5 * VS
+            check(wrong.sum() <= 0.01 * len(P) and border[wrong].all(),
+                  f"{g.name}, Margin {margin}: kept {int(kept.sum())} (want {int(want.sum())}), "
+                  f"{int(wrong.sum())} differ, all near the surface: {bool(border[wrong].all())}")
+
+# Fingerprint: moving a cutter in the collection changes it.
+fp = GN.fingerprint(node.node_group)
+cube2.location.x += 0.01
+bpy.context.view_layer.update()  # matrix_world follows location only after an update
+check(GN.fingerprint(node.node_group) != fp, "the group fingerprint follows the collection's objects")
 
 print("FAILED:" if FAILED else "ALL PASSED", *FAILED, sep="\n  ")
 sys.exit(1 if FAILED else 0)

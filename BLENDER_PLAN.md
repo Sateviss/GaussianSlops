@@ -346,7 +346,7 @@ Use separate chains when captures need different settings (e.g. a different fps)
 | *Measures + Filter* | Li / B | Points (+ …) → Array(s); Points + Selection → Points | measure nodes output Arrays; Compare / Boolean Math build the Selection instantly; Filter keeps it (its output holds only the kept points; to see the removed ones, Boolean Math Not → a second Filter → Set Point Colour into the same Viewer); info line "kept N of M". See Filters below |
 | Mirrors | L, O | plane collection + Cameras + Points → Planes | **Snap to wall** button (SVD fit to points around the edge, ref `snap_mirror`); normal turned to the reflecting side from the cameras (`orient_mirror`) |
 | Shapes | L, O | collection of boxes / ellipsoids / cylinders → Shapes | |
-| Crop points | Li | Points + Shapes → Points | removes points inside. Ref: `inside_cutouts` |
+| Crop points (built as the Geometry Nodes presets Keep / Remove Inside Mesh: Points, Splats or Volume + a collection of meshes) | Li | Points + Shapes → Points | removes points inside. Ref: `inside_cutouts` |
 
 ### Measures and filters (decision 17)
 A criterion = a **measure** node (outputs Arrays on the data's domain) + math nodes (a bool Selection) + one
@@ -405,7 +405,7 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
 | Train Splats (first version, built) | B | Views + Points → Splats (`splats.ply`, `ckpt.pt`, `live_splats.ply` while training (Update Every, SH degree 0), `metrics.json`, `preview.jpg` = render \| held-out photo) | Steps, Max Gaussians (MCMC cap), SH degree, start size, anti-aliased; Held Out = an optional yes/no Array on the Views (Index → Modulo 8 → Compare = 0). Views trained at their own size (Resize Frames on the Views makes them smaller, cameras included). MCMC + SelectiveAdam, loss 0.8·L1 + 0.2·(1−SSIM) + MCMC regularisers, frames streamed 8 ahead. Sample scene, 1296 frames, 311 k SfM points, 7000 steps: 2.6 min, 1 M Gaussians, held-out 23.8 dB |
 | Training set | L | Frames (undist., masks attached) + Cameras (+ held-out every N) → Training set | captures subset = Filter cameras upstream |
 | Train gsplat | B | Training set + Points (init) **or** Splats (fine-tune) (+ Planes, mirror mode) → Splats + Cameras (refined if pose opt) + metrics | MCMC, SelectiveAdam, dense-init scale 1.0, streaming frame loader (§9). Live preview. Ref: `make_views`, `init_splats`, `make_trainer`, `train`, `render`, `evaluate`, `behind_mirrors`, `pose_correction`, `load_frame`, `read_splat_ply` |
-| Splat Attributes, Neighbour Distance (B), Inside shapes (planned) → Filter Splats | Li | Splats → Splats | chat §19 floater cleanup as measure + Compare + Filter (see Measures and filters); Neighbour Distance also measures Points |
+| Splat Attributes, Neighbour Distance (B) → Filter Splats; inside meshes = Geometry Nodes preset | Li | Splats → Splats | chat §19 floater cleanup as measure + Compare + Filter (see Measures and filters); Neighbour Distance also measures Points |
 | Export splats | B | Splats + axis convention (Y-down / Z-up / Y-up, yaw) + format → file | rotates positions, quaternions **and SH** (fit per export with `gsplat.spherical_harmonics`). Ref: `rotate_splats`, `orientation_matrix` |
 | Environment from Splats (built) | B | Splats + an Empty (where an inserted object stands) → Environment (360° `environment.hdr`, Blender's equirectangular layout, Blender world axes) | Lighting for meshes placed in the splat scene: EEVEE's light probes don't capture Blender's Gaussian splats (checked: a chrome object reflects only the World), so gsplat renders a cube of six 90° views at the Empty (Gaussians nearer than Near Clip skipped), remapped to a panorama, sRGB → linear; Highlight Boost scales near-white pixels up (lamps and windows were clipped in the photos). **Use as World** puts it in the scene's World. Hash: the Empty's position (1 mm), not its rotation. Later: Lights from Splats (bright clusters → area lights) |
 
@@ -428,9 +428,13 @@ Undistort (B) · Manual masks (B, O) · Masks folder (L) · Mirror masks (B) · 
   a Mesh or Points; hash = the input plus a fingerprint of the group (nodes, interface defaults, the objects it
   reads with their placement and mesh vertices). A Volume comes back through a read-back modifier (Grid Voxelize →
   Grid to Points on `density`, `views` and `color` sampled there): voxels with density > 0.5 on the input's grid.
-  The group's inputs are drawn on the node like a modifier panel. Presets: Keep / Remove Inside Mesh (Object Info →
-  Mesh to SDF Grid at the Volume's voxel size → Sample Grid < 0 → Grid Deactivate Voxels; centres within about a
-  fifth of a voxel of the mesh's edges may land either way) and Volume to Mesh (Grid Dilate And Erode → Grid Mean →
+  The group's inputs are drawn on the node like a modifier panel. Presets: Keep / Remove Inside Mesh, for the node's
+  Type (Meshes = a collection: Collection Info (Relative) → Realize Instances → Mesh to SDF Grid → Sample Grid < 0;
+  overlapping meshes act as their union, checked against a ray-cast inside test that gets overlaps wrong). Volume:
+  at its voxel size → Grid Deactivate Voxels. Points / Splats: Voxel Size input → Delete Geometry; Splats test their
+  centre, Margin (in σ, the largest scale) shifts the threshold so keep drops splats sticking out and remove also drops
+  splats reaching in (band widened to the largest reach, at most 32 voxels). Elements within about a fifth of a voxel
+  of the mesh's edges may land either way and Volume to Mesh (Grid Dilate And Erode → Grid Mean →
   Grid to Mesh, Col from the nearest voxel) and Remove Small Blobs (Min Voxels, Gap: each voxel centre a ball of
   radius ((Gap + 1) × √3/2 + 0.1) voxels, Points to SDF Grid at half the voxel size (at the voxel size a one-voxel
   gap has no sample in it) → Grid to Mesh → Mesh Island; islands with negative signed volume are hollows inside a

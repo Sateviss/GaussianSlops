@@ -51,6 +51,8 @@ def _plain(v, depth=0):
     if isinstance(v, bpy.types.Object):
         return dict(object=v.name, matrix=[round(x, 6) for row in v.matrix_world for x in row],
                     data=getattr(v.data, "name", None), geometry=_geometry_hash(v))
+    if isinstance(v, bpy.types.Collection):  # its objects (children's included), placed and with their meshes
+        return dict(collection=v.name, objects=[_plain(o, depth) for o in sorted(v.all_objects, key=lambda o: o.name)])
     if isinstance(v, bpy.types.NodeTree):
         return fingerprint(v, depth + 1)
     if isinstance(v, bpy.types.ID):
@@ -513,28 +515,101 @@ def _deactivate(g, go, get, selection, x=200):
     g.links.new(store.outputs[0], go.inputs[0])
 
 
-def preset_inside(keep: bool):
-    """Keep (or remove) the voxels whose centre is inside a closed mesh: Object Info → Mesh to SDF Grid at the
-    Volume's voxel size → Sample Grid < 0, then Grid Deactivate Voxels on the density grid."""
-    g, gi, go = _new_group("Keep Inside Mesh" if keep else "Remove Inside Mesh")
-    _input(g, "Mesh", "NodeSocketObject", tip="A closed mesh: voxels with their centre inside it are "
-                                              + ("kept" if keep else "removed"))
-    get = _density(g, gi)
-    voxel = _voxel_size(g, get)
-    oi = _node(g, "GeometryNodeObjectInfo", -400, -400, transform_space="RELATIVE")
-    g.links.new(gi.outputs["Mesh"], oi.inputs["Object"])
-    sdf = _node(g, "GeometryNodeMeshToSDFGrid", 200, -400)
-    g.links.new(oi.outputs["Geometry"], sdf.inputs["Mesh"])
+def _meshes_sdf(g, gi, voxel, x=-400, y=-400):
+    """The signed distance to the meshes of the group's Meshes collection (negative inside): Collection Info
+    (Relative: in the data's coordinates) → Realize Instances → Mesh to SDF Grid at `voxel`. Overlapping meshes act
+    as their union. Returns the Mesh to SDF Grid node (its Band Width stays free) and the sampled distance at each
+    element's position."""
+    ci = _node(g, "GeometryNodeCollectionInfo", x, y, transform_space="RELATIVE")
+    g.links.new(gi.outputs["Meshes"], ci.inputs["Collection"])
+    real = _node(g, "GeometryNodeRealizeInstances", x + 200, y)
+    g.links.new(ci.outputs[0], real.inputs[0])
+    sdf = _node(g, "GeometryNodeMeshToSDFGrid", x + 400, y)
+    g.links.new(real.outputs[0], sdf.inputs["Mesh"])
     g.links.new(voxel, sdf.inputs["Voxel Size"])
-    pos = _node(g, "GeometryNodeInputPosition", 200, -600)
-    smp = _node(g, "GeometryNodeSampleGrid", 400, -400)
+    pos = _node(g, "GeometryNodeInputPosition", x + 400, y - 200)
+    smp = _node(g, "GeometryNodeSampleGrid", x + 600, y)
     g.links.new(sdf.outputs[0], smp.inputs["Grid"])
     g.links.new(pos.outputs[0], smp.inputs["Position"])
-    cmp = _node(g, "FunctionNodeCompare", 600, -400, data_type="FLOAT",
-                operation="GREATER_EQUAL" if keep else "LESS_THAN")  # the voxels to deactivate
-    g.links.new(smp.outputs[0], cmp.inputs[0])
+    return sdf, smp.outputs[0]
+
+
+def _math(g, op, a, b=None, x=0, y=0):
+    n = _node(g, "ShaderNodeMath", x, y, operation=op)
+    for i, v in enumerate((a, b)):
+        if v is None:
+            continue
+        if isinstance(v, (int, float)):
+            n.inputs[i].default_value = v
+        else:
+            g.links.new(v, n.inputs[i])
+    return n.outputs[0]
+
+
+def _meshes_input(g, keep: bool, what: str):
+    _input(g, "Meshes", "NodeSocketCollection",
+           tip=f"A collection of closed meshes: {what} inside any of them are " + ("kept" if keep else "removed"))
+
+
+def preset_inside(keep: bool, data_type: str = "VOLUME"):
+    """Keep (or remove) what lies inside the closed meshes of a collection, by the signed distance to them
+    (`_meshes_sdf`, negative inside). Volume: voxel centres, the SDF at the Volume's voxel size, Grid Deactivate
+    Voxels on the density grid. Points: positions, Delete Geometry. Splats: centres, with a Margin in σ (the
+    splat's largest scale): keep = only splats deeper inside than Margin × σ, remove = also splats reaching
+    into a mesh by Margin × σ. The SDF's band is widened to the largest Margin × σ (at most 32 voxels; beyond
+    it a splat is tested that deep)."""
+    title = "Keep Inside Mesh" if keep else "Remove Inside Mesh"
+    if data_type == "VOLUME":
+        g, gi, go = _new_group(title)
+        _meshes_input(g, keep, "voxels with their centre")
+        get = _density(g, gi)
+        voxel = _voxel_size(g, get)
+        _, dist = _meshes_sdf(g, gi, voxel)
+        cmp = _node(g, "FunctionNodeCompare", 600, -400, data_type="FLOAT",
+                    operation="GREATER_EQUAL" if keep else "LESS_THAN")  # the voxels to deactivate
+        g.links.new(dist, cmp.inputs[0])
+        cmp.inputs[1].default_value = 0.0
+        _deactivate(g, go, get, cmp.outputs[0])
+        return g
+    splats = data_type == "SPLATS"
+    g, gi, go = _new_group(f"{title} ({'Splats' if splats else 'Points'})")
+    _meshes_input(g, keep, "splats with their centre" if splats else "points")
+    _input(g, "Voxel Size", "NodeSocketFloat", 0.02, 0.0005, 10.0,
+           "Grid spacing of the meshes' signed distance, in scene units: elements within about a fifth of it "
+           "of a mesh surface may land on either side").subtype = "DISTANCE"
+    sdf, dist = _meshes_sdf(g, gi, gi.outputs["Voxel Size"])
+    if splats:
+        _input(g, "Margin", "NodeSocketFloat", 0.0, 0.0, 10.0,
+               "How far a splat must clear the mesh surface, in its own σ (largest scale): 0 = test the centre "
+               "only; keep → drop splats sticking out, remove → also drop splats reaching in")
+        attr = _node(g, "GeometryNodeInputNamedAttribute", -400, -800, data_type="FLOAT_VECTOR")
+        attr.inputs["Name"].default_value = "scale"
+        sep = _node(g, "ShaderNodeSeparateXYZ", -200, -800)
+        g.links.new(attr.outputs["Attribute"], sep.inputs[0])
+        sigma = _math(g, "MAXIMUM", _math(g, "MAXIMUM", sep.outputs[0], sep.outputs[1], 0, -800), sep.outputs[2],
+                      200, -800)
+        reach = _math(g, "MULTIPLY", sigma, gi.outputs["Margin"], 400, -800)
+        # band: the largest reach in voxels + 1, at least Mesh to SDF Grid's 3, at most 32
+        stat = _node(g, "GeometryNodeAttributeStatistic", 400, -1000)
+        g.links.new(gi.outputs[0], stat.inputs["Geometry"])
+        g.links.new(reach, stat.inputs["Attribute"])
+        band = _math(g, "ADD", _math(g, "CEIL", _math(g, "DIVIDE", stat.outputs["Max"], gi.outputs["Voxel Size"],
+                                                      600, -1000), None, 800, -1000), 1.0, 1000, -1000)
+        band = _math(g, "MINIMUM", _math(g, "MAXIMUM", band, 3.0, 1200, -1000), 32.0, 1400, -1000)
+        g.links.new(band, sdf.inputs["Band Width"])
+        deepest = _math(g, "MULTIPLY", _math(g, "SUBTRACT", band, 1.0, 1600, -1000), gi.outputs["Voxel Size"],
+                        1800, -1000)
+        reach = _math(g, "MINIMUM", reach, deepest, 1800, -800)
+        dist = _math(g, "ADD" if keep else "SUBTRACT", dist, reach, 2000, -400)
+    cmp = _node(g, "FunctionNodeCompare", 2200, -200, data_type="FLOAT",
+                operation="GREATER_EQUAL" if keep else "LESS_THAN")  # the elements to delete
+    g.links.new(dist, cmp.inputs[0])
     cmp.inputs[1].default_value = 0.0
-    _deactivate(g, go, get, cmp.outputs[0])
+    dele = _node(g, "GeometryNodeDeleteGeometry", 2400, 0, domain="POINT")
+    g.links.new(gi.outputs[0], dele.inputs["Geometry"])
+    g.links.new(cmp.outputs[0], dele.inputs["Selection"])
+    go.location = (2600, 0)
+    g.links.new(dele.outputs[0], go.inputs[0])
     return g
 
 
@@ -676,8 +751,10 @@ def preset_to_mesh():
     return g
 
 
-PRESETS = [("KEEP_INSIDE", "Keep Inside Mesh", "Volume → Volume: keep the voxels inside a closed mesh"),
-           ("REMOVE_INSIDE", "Remove Inside Mesh", "Volume → Volume: remove the voxels inside a closed mesh"),
+PRESETS = [("KEEP_INSIDE", "Keep Inside Mesh", "Points, Splats or a Volume (the node's Type) → the same: keep what "
+                                               "lies inside the closed meshes of a collection"),
+           ("REMOVE_INSIDE", "Remove Inside Mesh", "Points, Splats or a Volume (the node's Type) → the same: remove "
+                                                   "what lies inside the closed meshes of a collection"),
            ("SMALL_BLOBS", "Remove Small Blobs", "Volume → Volume: remove blobs of fewer than N voxels"),
            ("TO_MESH", "Volume to Mesh", "Volume → Mesh: a smoothed, coloured surface around the voxels")]
 
@@ -721,14 +798,16 @@ class SPLATTING_OT_geonodes_preset(bpy.types.Operator):
         node = tree.nodes.get(self.node) if tree else None
         if node is None:
             return {"CANCELLED"}
+        node.output_type = "SAME"
+        if self.preset in ("KEEP_INSIDE", "REMOVE_INSIDE"):  # for the node's own Type
+            node.node_group = preset_inside(self.preset == "KEEP_INSIDE", node.data_type)
+            return {"FINISHED"}
         node.data_type = "VOLUME"
         if self.preset == "TO_MESH":
             node.output_type = "MESH"
             node.node_group = preset_to_mesh()
         else:
-            node.output_type = "SAME"
-            node.node_group = (preset_small_blobs() if self.preset == "SMALL_BLOBS"
-                               else preset_inside(self.preset == "KEEP_INSIDE"))
+            node.node_group = preset_small_blobs()
         return {"FINISHED"}
 
 
